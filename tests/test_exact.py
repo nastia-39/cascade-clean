@@ -298,3 +298,49 @@ def test_the_evidence_on_the_atoms_in_use_is_the_evidence(listed):
     wide = laplace(packed(state, room=16), jnp.asarray(y), jnp.asarray(scales), jnp.asarray(t))  # more room than the arrays held
     np.testing.assert_allclose(wide[0], full[0], rtol=1e-10, atol=1e-10)
     np.testing.assert_allclose(wide[1], full[1], rtol=1e-9)
+
+
+@pytest.mark.parametrize("paths", [2, 4])
+def test_with_kept_lists_the_loop_only_descends(paths):
+    """``Constants.keep``: within one loop at fixed ``t`` every state recorded has a lower
+    ``−log Z_t`` on its lists than the one before, unless ``mend`` came between (which removes
+    without a test); and the fit ends."""
+    from clean.anneal import Constants, Fit
+
+    sigma2 = 1e-3
+    _, _, scales, y = scene(2, 3, (2, 2), 300, 7, t=sigma2)
+    rows = []
+    fit = Fit(y, scales, sigma2, Constants(every=4, paths=paths, keep=True), cap=2, sink=lambda row, st: rows.append(row))
+    fit.run()
+    assert any(r.get("event") == "lists" for r in rows)  # the fit went on lists
+    last, checked = None, 0
+    for r in rows:
+        if "forced" in r or "event" in r:
+            last = None
+        elif "nll" in r and r["valid"]:
+            now = (r["t"], r["nll"] + r["rest"])
+            if last is not None and last[0] == now[0]:
+                assert now[1] <= last[1] + 0.02  # the rows are rounded to 0.01
+                checked += 1
+            last = now
+    assert checked >= 1
+
+
+def test_an_atom_of_one_datum_is_not_lost_by_rounding():
+    """``Fit.lost``: the threshold of ``Constants.lost`` data allows for the rounding of a sum of
+    N responsibilities, and for nothing more."""
+    from clean.anneal import Constants, Fit
+
+    thetas, weights, scales, y = scene(2, 3, (2, 2), 300, 7)
+    fit = Fit(y, scales, 1e-3, Constants(), cap=2)
+    n, eps = y.shape[0], float(np.finfo(y.dtype).eps)
+    assert fit.lost == pytest.approx(1.0 - n * eps, abs=1e-15) and fit.lost < 1.0
+
+    def held(points):
+        w = [np.array([points / n, 1.0 - points / n]), weights[1]]
+        return from_atoms(thetas, w, 2)
+
+    assert not fit.broken(held(1.0 - 0.5 * n * eps), 0.05)  # one datum, to rounding
+    assert fit.mend(held(1.0 - 0.5 * n * eps), 0.05) is None
+    assert fit.broken(held(1.0 - 1e-6), 0.05)  # less than one datum
+    assert fit.broken(held(0.5), 0.05)

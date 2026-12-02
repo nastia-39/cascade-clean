@@ -162,3 +162,114 @@ Tried at the user's request and not adopted: several trials descended at once on
 Measured at `K = (20, 20, 18, 1, 12)`: 18 ms per trial and step in a batch of 8 against 22 ms
 alone, and the evidence slower in a batch than alone (1.37 s against 0.96 s per trial).  The
 work is bound by memory traffic, so a batch has nothing idle to use.
+
+## The translation rule, added 2026-12-01 (the user's decision)
+
+`clean/shift.py` implements `φ(x; θ) = b` (CLAUDE.md §1), the rule ALGORITHM.md works out in
+full.  The loop of `anneal.Fit`, the lists of §9 and the changes of support are shared with the
+affine rule: `Fit` now calls its rule's functions through one object (`anneal.affine()`, or
+`shift.kit(d)`), and `lists.start`, `resample` and `fresh` take the rule's responsibilities and
+alternatives as arguments.  The affine behaviour is unchanged (its 19 tests pass as before).
+
+- **One small system.**  The endpoint is `e_κ = c_κᵀ B`, linear in all atoms at once, so the
+  sums of the algorithm reduce to `C = Σ_κ N_κ c_κ c_κᵀ` of size `Σ_l cap_l`, the same for every
+  coordinate (§3.3).  The position update solves `(C + t d I) δB = Σ_κ c_κ m_κᵀ − t d B` for all
+  atoms jointly: it is the exact minimizer of the frozen bound, not one level at a time.
+- **The evidence without the big matrix.**  With the responsibilities in the mean, the Hessian
+  in the atoms is `(d I + C/t) ⊗ I_d`; its half log-determinant less the prior's normalization
+  is `(d/2) log det(I + C/(t d))`.  The free weights add the determinant of `N_a / w_a²` tied
+  by their sum.  The data that are not sure of their path subtract `Σ_n Cov_n(z)`, a sum of one
+  term per listed entry, which enters by the matrix determinant lemma as a matrix as large as
+  the number of such entries (`_undecided`).  Entries with a responsibility below the float
+  resolution of the sums are left out: in double precision that is none of them.  Checked
+  against the Hessian of the slow objective by automatic differentiation, to `1e-6`.
+- **Two dimensions.**  `d` is the dimension of the model; the arrays may be narrower, the data
+  given in the coordinates of their span (`shift.span`, used by `run.py` when there are fewer
+  data than dimensions).  Every atom the algorithm makes lies in that span, and the coordinates
+  left out see the same `C` and no residual, so the fit is the same with `d` entering as a
+  number: in the prior, in `t d`, in `2 d t²` and in the factor `d/2` of the determinant.
+  Checked: a fit in all coordinates and the fit in the span agree in atoms, likelihood, evidence
+  and split scores.
+
+Numerical only:
+
+- `C` is singular along a shift of one level against another and for atoms not in use; the
+  right-hand side is exactly zero there.  Those directions are told from float noise by the
+  singular values (the rule `geometry` uses for unseen coordinates).
+- The singular values are taken from the factor `√N_κ c_κ` (a QR, then an SVD of the triangle)
+  and not from `C`: the levels' scales put its eigenvalues `s_l²` apart, and the factor halves
+  that range in digits.
+- `rest` is summed on the host term by term.  Its two large parts are of order `d` per atom,
+  and a float32 total would not resolve a nat.
+- The fall of the prior term in a step is computed from the change of the atoms, not as the
+  difference of two totals.
+
+Limits, as it stands:
+
+- The split direction is the top eigenvector of an `m × m` matrix per atom, formed and
+  diagonalized: fine for `m` of about a thousand, not beyond.
+- Under full enumeration the residuals are stored per datum and row of the table, so at large
+  `m` the lists must start early (`--every` small).
+- A law with too many paths to enumerate is scored on a list of paths per datum
+  (`shift.listed_nll`), an upper bound of `−log p` for the fit and for the truth alike.
+  `run.py` also reports a floor: the true support with its atoms fitted to the same data.
+- Not recorded in the runs database yet (the recorder's held-out score enumerates paths).
+
+## Lists drawn with replacement, an option added 2026-12-01 (the user's request)
+
+`Constants.replace` (`run.py --with-replacement`): each redraw of a level takes `S` independent
+draws in proportion to the weights and the repeats are one entry of the list
+(`lists._draw(replace=True)`), so a list holds at most `S` paths and as few as one where a
+datum is sure of its path.  The sums are as before: over the distinct listed paths, each with
+its exact weight.  The default stays without replacement.
+
+Measured so far, nothing more: on a shift-only scene whose data are sure of their paths the
+two give the same fit to every digit; on the two-level affine check with lists forced on from
+the first state and 8 draws (`--every 4 --paths 8`), drawing with replacement cycles at the
+first temperature between `K = (1,1)` and `(2,1)`, as it did when it was first tried: a split
+is judged with its twins listed and accepted by about a nat, then the redraw leaves the minor
+path out of most lists and the atom is removed.
+
+## Lists kept with the state, an option added 2026-12-02 (the user's decision)
+
+`Constants.keep` (`run.py --keep-heaviest`).  The reason: with drawn lists the loop at fixed `t`
+compares numbers that are not of the same kind.  A creation is judged on the lists of the state
+before with their twins; once accepted, the lists are drawn anew, and the same state has another
+`−log Z_t` on them.  A removal can then be accepted against that second number, and the loop
+returns to where it was (seen with 15 draws per datum, and with an atom of one datum that is
+whole on the trial's lists and lost on the next).
+
+With the option the lists are part of the state and a state is only judged on the lists it
+keeps:
+
+- Nothing is drawn.  A list is updated to the heaviest paths among its own and their neighbours
+  on one level (`lists._draw(heaviest=True)`).  The listed paths are among the candidates, so a
+  list of at most `S` paths loses no listed mass at the state it is updated at.
+- A trial whose lists are wider than `S` (the twins of §9) is descended on them, cut to its `S`
+  heaviest paths on the level of the move, and descended again; it is judged there and, if
+  accepted, keeps those lists (`Fit.best`).  Nothing is redrawn after an acceptance.
+- Any other update of the lists (at the start of a loop, and after an acceptance, over all
+  levels) is taken only if `−log Z_t` on the new lists is not higher and no atom is lost or
+  merged by it (`Fit.renewed`).
+
+Every accepted change within one loop then lowers one number, `−log Z_t` of the state on its
+lists, so the loop cannot return to a state it has left.  `Fit.mend` still removes without a
+test, but only a state that a change of `t` has broken.
+
+What it gives up: §9 has the two sides of a test share their lists.  Here the trial is on its
+own `S` heaviest paths, so where `S` paths do not hold a datum's posterior a creation is charged
+for the mass its twins push out of the list (up to `log 2` for a datum that is undecided between
+the two halves), and the fit then creates later than it should.  Where the lists hold the
+posterior the two are the same.  Not yet measured beyond the checks in `tests`.
+
+## Rounding allowed in the "lost" test, 2026-12-02 (numerical only; the user's request)
+
+An atom is lost when it holds fewer than `Constants.lost = 1.0` data, that is when `N w < 1`.
+An atom that holds exactly one datum has `N w = 1` to the rounding of a sum of `N`
+responsibilities, and float32 put it on either side: in run ee5b37a4 three such atoms stood at
+1.0000002 to 1.0000007 data, were removed without a test when a redraw or a new `t` moved the
+last digit, and made most trials end "lost".  The test is now `N w < 1 − N · eps` (`Fit.lost`;
+`eps` the spacing of the fit's precision: `1.2e-4` data for `N = 1000` in float32), a bound on
+that rounding.  The definition is unchanged: an atom whose datum gives it less than that, by a
+real share of the datum on other paths, is lost as before.  Whether an atom of one datum should
+be allowed at all is CLAUDE.md §3.5 and is not touched.

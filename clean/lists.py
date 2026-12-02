@@ -111,19 +111,41 @@ def _first(codes: np.ndarray, valid: np.ndarray) -> np.ndarray:
     return out & valid
 
 
-@functools.partial(jax.jit, static_argnames=("size",))
-def _draw(logits: Array, key: Array, size: int) -> tuple[Array, Array]:
-    """``size`` candidates per row without replacement, in proportion to ``exp(logits)``
-    (the largest of the logits with independent Gumbel noise added)."""
+@functools.partial(jax.jit, static_argnames=("size", "replace", "heaviest"))
+def _draw(logits: Array, key: Array, size: int, replace: bool = False, heaviest: bool = False) -> tuple[Array, Array]:
+    """``size`` candidates per row in proportion to ``exp(logits)``: a value that is finite
+    where the draw is of a candidate, and the candidate's place.  Without replacement: the
+    largest of the logits with independent Gumbel noise added.  With replacement
+    (``replace``): ``size`` independent draws, which may repeat.  ``heaviest``: no draw, the
+    ``size`` candidates of largest weight."""
+    if heaviest:
+        return jax.lax.top_k(logits, size)
+    if replace:
+        # by the cumulative weights of each row, so that the memory is rows x (candidates + size)
+        # and not rows x candidates x size
+        top = jnp.max(logits, axis=1, keepdims=True)
+        some = jnp.isfinite(top)
+        cdf = jnp.cumsum(jnp.where(some, jnp.exp(logits - jnp.where(some, top, 0.0)), 0.0), axis=1)
+        u = jax.random.uniform(key, (logits.shape[0], size), logits.dtype) * cdf[:, -1:]
+        pos = jax.vmap(lambda c, v: jnp.searchsorted(c, v, side="right"))(cdf, u)
+        pos = jnp.clip(pos, 0, logits.shape[1] - 1)
+        return jnp.take_along_axis(logits, pos, axis=1), pos
     noisy = logits + jax.random.gumbel(key, logits.shape, logits.dtype)
     return jax.lax.top_k(noisy, size)
 
 
 def resample(state: State, y: Array, scales: Array, t: Array, key: Array, size: int,
-             levels: tuple[int, ...] | None = None) -> State:  # fmt: skip
+             levels: tuple[int, ...] | None = None, alternatives=None, replace: bool = False,
+             heaviest: bool = False) -> State:  # fmt: skip
     """One sweep: for each level in turn, each datum's list becomes ``size`` paths drawn
     without replacement among its listed paths with every atom of the level in place of their
-    own.  Returns the state with its lists rebuilt."""
+    own.  Returns the state with its lists rebuilt.  ``alternatives``: the rule's ``conditional``
+    (the affine one if not given).  ``replace``: ``size`` draws with replacement instead; the
+    repeats are one entry of the list (``build``), so a list then holds at most ``size`` paths
+    and usually fewer.  ``heaviest``: no draw; the ``size`` heaviest of the candidates.  The
+    candidates include the listed paths themselves, so a list of at most ``size`` paths then
+    never loses listed mass ``Σ_κ π_κ k_t(y_n − e_κ)`` at the state it is updated at."""
+    alternatives = alternatives or conditional
     cap = tuple(int(w.shape[0]) for w in state.w)
     base = np.concatenate([[1], np.cumprod(np.asarray(cap, np.int64))[:-1]])
     chains = np.array(state.paths.chains)
@@ -132,10 +154,11 @@ def resample(state: State, y: Array, scales: Array, t: Array, key: Array, size: 
         key, sub = jax.random.split(key)
         valid = (chains >= 0).all(-1)
         opened = (np.where(valid[..., None], chains, 0).astype(np.int64) * base).sum(-1) - chains[..., lv] * base[lv]
-        logits = conditional(state, y, scales, t, state.paths.crow, level=lv)
+        logits = alternatives(state, y, scales, t, state.paths.crow, level=lv)
         logits = jnp.where(jnp.asarray(_first(opened, valid))[..., None], logits, -jnp.inf)
         width = chains.shape[1] * cap[lv]
-        vals, pos = _draw(logits.reshape(chains.shape[0], width), sub, min(size, width))
+        take = size if replace and not heaviest else min(size, width)
+        vals, pos = _draw(logits.reshape(chains.shape[0], width), sub, take, replace, heaviest)
         vals, pos = np.asarray(vals), np.asarray(pos)
         new = chains[rows, pos // cap[lv]]
         new[..., lv] = pos % cap[lv]
@@ -162,23 +185,31 @@ def moved(state: State, level: int, source: int, target: int) -> State:
     return with_chains(state, chains)
 
 
-def start(state: State, y: Array, scales: Array, t: Array, key: Array, size: int) -> np.ndarray:
-    """Chains for a state held under full enumeration: up to ``size`` paths per datum, drawn
-    without replacement in proportion to the responsibilities."""
+def _respond(state: State, y: Array, scales: Array, t: Array, idx: Array | None):
+    """``−log p_t(y_n)``, the responsibilities and the residuals of the affine rule."""
     from .model import responsibilities
 
-    _, r, _ = responsibilities(geometry(state, scales), y, t, None)
-    vals, rows = _draw(log0(r), key, min(size, r.shape[1]))
+    return responsibilities(geometry(state, scales), y, t, idx)
+
+
+def start(state: State, y: Array, scales: Array, t: Array, key: Array, size: int, respond=None,
+          replace: bool = False, heaviest: bool = False) -> np.ndarray:  # fmt: skip
+    """Chains for a state held under full enumeration: up to ``size`` paths per datum, drawn
+    without replacement in proportion to the responsibilities (with replacement if ``replace``).
+    ``respond``: the rule's responsibilities (the affine ones if not given)."""
+    _, r, _ = (respond or _respond)(state, y, scales, t, None)
+    take = size if replace and not heaviest else min(size, r.shape[1])
+    vals, rows = _draw(log0(r), key, take, replace, heaviest)
     return np.where(np.isfinite(np.asarray(vals))[..., None], np.asarray(state.paths.lab)[np.asarray(rows)], -1)
 
 
-def fresh(state: State, y: Array, scales: Array, t: Array, key: Array, size: int, tol: float, most: int = 20) -> State:
+def fresh(state: State, y: Array, scales: Array, t: Array, key: Array, size: int, tol: float, most: int = 20,
+          respond=None, alternatives=None, replace: bool = False, heaviest: bool = False) -> State:  # fmt: skip
     """Lists for a state that has none and too many paths to enumerate (a fit taken up again
     from its stored atoms; ``state.paths`` is not read).  Each datum starts from one path, and
     the lists are redrawn one level at a time (``resample``) until a sweep raises
-    ``Σ_n log p_t(y_n)`` over the lists by no more than ``tol``."""
-    from .model import responsibilities
-
+    ``Σ_n log p_t(y_n)`` over the lists by no more than ``tol``.  ``respond``, ``alternatives``:
+    the rule's functions, as in ``start`` and ``resample``."""
     n, L = int(y.shape[0]), len(state.w)
     chains = np.full((n, size, L), -1, np.int64)
     chains[:, 0, :] = [int(np.flatnonzero(np.asarray(o))[0]) for o in state.on]
@@ -186,8 +217,8 @@ def fresh(state: State, y: Array, scales: Array, t: Array, key: Array, size: int
     last = np.inf
     for _ in range(most):
         key, sub = jax.random.split(key)
-        state = resample(state, y, scales, t, sub, size)
-        now = float(jnp.sum(responsibilities(geometry(state, scales), y, t, state.paths.idx)[0]))
+        state = resample(state, y, scales, t, sub, size, alternatives=alternatives, replace=replace, heaviest=heaviest)
+        now = float(jnp.sum((respond or _respond)(state, y, scales, t, state.paths.idx)[0]))
         if last - now <= tol:
             break
         last = now

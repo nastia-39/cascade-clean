@@ -40,11 +40,17 @@ class DbRecorder:
     def __init__(self, name: str, scene: str | None, n: int, d: int, scales, sigma: float, truth_k: list[int],
                  extra: dict, experiment: str | None = None, label: str = "",
                  held: np.ndarray | None = None, truth=None, drawn: dict | None = None,
-                 resume: str | None = None, elapsed: float = 0.0) -> None:  # fmt: skip
+                 resume: str | None = None, elapsed: float = 0.0, group: str = "affine",
+                 score=None, shown=None) -> None:  # fmt: skip
         """``scene``: a scene file of the earlier project, copied to the run; or ``None`` with
         ``drawn``, the arrays of a scene drawn here, written in the same layout.  ``resume``: the
-        id of a recorded run to go on writing to, ``elapsed`` seconds into it."""
+        id of a recorded run to go on writing to, ``elapsed`` seconds into it.  ``group``: the
+        rule, in the earlier project's word (``"affine"``, or ``"translation"``).  ``score``:
+        ``(state, t) -> (fit, truth)``, the mean held-out ``−log p_t`` of both without the
+        kernel's constant, for laws whose paths cannot be enumerated.  ``shown``: the arrays a
+        state is stored as, if not ``point`` (a fit kept in other coordinates than the data's)."""
         self.held, self.truth, self.scales = held, truth, np.asarray(scales)
+        self.score, self.shown_as = score, shown or point
         self.target: dict[float, float] = {}  # the truth's held-out score, per t
         self.db = Runs.default()
         self.n, self.d, self.truth_k = n, d, truth_k
@@ -69,7 +75,7 @@ class DbRecorder:
         params.setdefault("L", len(truth_k))
         params.setdefault("k", truth_k[0] if len(set(truth_k)) == 1 else truth_k)
         params.setdefault("rho", float(scales[1] / scales[0]) if len(scales) > 1 else 0.5)
-        params.update(d=d, n=n, sigma=sigma, group="affine", precision="float32",
+        params.update(d=d, n=n, sigma=sigma, group=group, precision="float32",
                       algorithm="cascade-clean", **extra)  # fmt: skip
         if scene:
             params["scene_of"] = Path(scene).parent.name
@@ -106,11 +112,14 @@ class DbRecorder:
     def held_out(self, state, t: float) -> tuple[float | None, float | None]:
         """Held-out ``−ℓ(t)/N`` of the state and of the truth, at the same ``t``, with the
         kernel's constant as in the train column."""
+        const = 0.5 * self.d * math.log(2.0 * math.pi * t)
+        if self.score is not None:
+            fit, target = self.score(state, t)
+            return (fit + const if math.isfinite(fit) else None), target + const
         if self.held is None or self.truth is None:
             return None, None
         from clean.scene import nll
 
-        const = 0.5 * self.d * math.log(2.0 * math.pi * t)
         if t not in self.target:
             self.target[t] = float(nll(self.truth, self.held, self.scales, t).mean()) + const
         score = float(nll(state, self.held, self.scales, t).mean()) + const
@@ -161,7 +170,7 @@ class DbRecorder:
         self.trials = []
         if k != self.shown:
             path = self.folder / f"{self.seq:06d}.npz"
-            np.savez(str(path), **point(state))
+            np.savez(str(path), **self.shown_as(state))
             self.db.add_snapshot(self.run_id, self.seq, float(row["t"]), str(path))
             self.shown = k
 
@@ -170,7 +179,7 @@ class DbRecorder:
             self._step(r["t"], self.base)
             self._trial(r, False)
         path = self.folder / "final.npz"
-        np.savez(str(path), **point(state))
+        np.savez(str(path), **self.shown_as(state))
         self.db.add_snapshot(self.run_id, -1, 0.0, str(path))
         counts = [int(np.asarray(on).sum()) for on in state.on]
         nan = float("nan")

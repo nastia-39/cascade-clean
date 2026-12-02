@@ -30,6 +30,22 @@ def draw(seed: int, ks: tuple[int, ...], d: int, scales: np.ndarray, sigma: floa
     return thetas, weights, sample(n), sample(held)
 
 
+def draw_shift(seed: int, ks: tuple[int, ...], d: int, scales: np.ndarray, sigma: float, n: int, held: int):
+    """As ``draw`` for the translation rule (CLAUDE.md §1: ``φ(x; θ) = b``): atoms ``b`` alone,
+    ``(K_l, d, 1)``, every coordinate ``N(0, 1/d)``."""
+    rng = np.random.default_rng(seed)
+    thetas = [rng.normal(size=(k, d, 1)).astype(np.float32) / np.sqrt(d) for k in ks]
+    weights = [rng.dirichlet(np.ones(k)).astype(np.float32) for k in ks]
+
+    def sample(m):
+        x = np.zeros((m, d))
+        for lv, k in enumerate(ks):
+            x = x + scales[lv] * thetas[lv][rng.choice(k, size=m, p=weights[lv] / weights[lv].sum())][:, :, 0].astype(np.float64)
+        return (x + sigma * rng.normal(size=(m, d))).astype(np.float32)
+
+    return thetas, weights, sample(n), sample(held)
+
+
 def load_earlier(path: str):
     """A scene file of the earlier project: data, held-out data, scales, and the truth with
     atoms stored as ``(b, vec A)`` row-major."""

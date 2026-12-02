@@ -6,6 +6,7 @@ import json
 import math
 import time
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import jax
@@ -17,6 +18,12 @@ from . import lists, moves
 from .descent import descend
 from .evidence import laplace
 from .model import State, caps, counts, every_path, grow, initial, packed
+
+
+def affine() -> SimpleNamespace:
+    """The functions of the affine rule (CLAUDE.md §1: ``φ(x; θ) = b + A x``) that the loop
+    calls.  ``clean.shift.kit`` gives the same for the translation rule."""
+    return SimpleNamespace(lists=lists, moves=moves, descend=descend, laplace=laplace, packed=packed, grow=grow, initial=initial)
 
 
 class Constants(NamedTuple):
@@ -35,7 +42,9 @@ class Constants(NamedTuple):
     """§10 "when two atoms count as merged" (open, CLAUDE.md §3.5): their separation
     (``moves.separations``) is below ``merged · t``, a tenth of the kernel's width."""
     lost: float = 1.0
-    """§10 "a weight as lost" (open, CLAUDE.md §3.5): the atom holds less than this many data."""
+    """§10 "a weight as lost" (open, CLAUDE.md §3.5): the atom holds less than this many data.
+    The test allows for rounding (``Fit.lost``), so that an atom of exactly this many data is
+    not lost by the last digit of its weight."""
     ghost_tol: float = 1e-6
     """§4.2.2 "repeat to a fixed point": the climb stops when ``log g_l`` rises by less."""
     ghost_steps: int = 200
@@ -46,6 +55,21 @@ class Constants(NamedTuple):
     """§9: every path is enumerated while the arrays hold at most this many; beyond, lists."""
     seed: int = 0
     """Of the sampling of paths (§9)."""
+    replace: bool = False
+    """§9: the lists are drawn with replacement, the repeats merged (shorter lists where a
+    datum is sure of its path; a path of small weight is then sometimes left out).  False:
+    without replacement, so that few paths are always all listed."""
+    keep: bool = False
+    """§9, "a list is frozen during a descent": carried through the whole loop at fixed ``t``
+    (the user's decision of 2026-12-02), so that the lists are part of the state and a state is
+    only ever judged on the lists it keeps.  Nothing is drawn: a list is updated to the
+    heaviest paths among its own and their neighbours (``lists.resample``, ``heaviest``).  A
+    trial state whose lists are wider than ``paths`` (the twins of §9) is cut to its heaviest
+    ``paths`` and descended again before it is judged, and if accepted it keeps those lists.
+    Any other update of the lists is taken only if ``−log Z_t`` is not higher on them and no
+    atom is lost or merged by it (``Fit.renewed``).  Every change within one loop then lowers
+    the same number, so the loop cannot return to a state it has left.  False: the lists are
+    drawn anew each round and after each accepted move."""
     every_split: bool = True
     """§4.4, within a level.  True: "the exact version", every split candidate of a level is
     descended and judged (the user's decision of 2026-11-30).  False: only the candidate of
@@ -71,14 +95,19 @@ class Fit:
     def __init__(
         self, y: np.ndarray, scales: np.ndarray, sigma2: float, consts: Constants | None = None,
         log: str | None = None, cap: int = 8, sink: Callable[[dict, State | None], None] | None = None,
-        elapsed: float = 0.0,
+        elapsed: float = 0.0, kit: SimpleNamespace | None = None,
     ) -> None:  # fmt: skip
+        self.k = kit if kit is not None else affine()  # the rule φ of CLAUDE.md §1
         self.y = jnp.asarray(y)
         self.dtype = self.y.dtype
         self.scales = jnp.asarray(scales, self.dtype)
         self.sigma2 = float(sigma2)
         self.c = consts = consts or Constants()
         self.n, self.d = y.shape
+        # Numerical only: a weight is a sum of N responsibilities in the fit's precision, with a
+        # relative rounding of at most N · eps.  The threshold is lowered by that much, so that
+        # an atom holding exactly ``consts.lost`` data is on one side of it whatever the rounding.
+        self.lost = consts.lost * (1.0 - self.n * float(jnp.finfo(self.dtype).eps))
         self.L = int(scales.shape[0])
         self.cap = cap
         # §7.3: Δ log t = (1/8) log(s_l² / s_{l+1}²); one level has no ratio, and the page's
@@ -126,11 +155,11 @@ class Fit:
         """Twice the room on one level; the paths go on lists first if they would no longer
         all be enumerated (§9)."""
         if state.paths.idx is None and 2 * math.prod(caps(state)) > self.c.every:
-            chains = lists.start(state, self.y, self.scales, self.T(t), self.draw(), self.c.paths)
-            state = lists.with_chains(state, chains)
+            chains = self.k.lists.start(state, self.y, self.scales, self.T(t), self.draw(), self.c.paths, replace=self.c.replace, heaviest=self.c.keep)
+            state = self.k.lists.with_chains(state, chains)
             self.record(t=t, event="lists", K=counts(state), per_datum=self.c.paths,
                         rows=int(np.asarray(state.paths.use).sum()))  # fmt: skip
-        return grow(state, lv)
+        return self.k.grow(state, lv)
 
     def transfers(self, state: State, t: float) -> list[Proposal]:
         """Where one of two adjacent levels holds a single atom: the same endpoints with the
@@ -148,7 +177,7 @@ class Fit:
                 st = state
                 while caps(st)[dst] < k[src]:
                     st = self.grown(st, dst, t)
-                new = moves.transferred(st, np.asarray(self.scales), lv, up)
+                new = self.k.moves.transferred(st, np.asarray(self.scales), lv, up)
                 out.append(Proposal("promote" if up else "demote", lv, new, (), {"atoms": k[src]}))
         return out
 
@@ -156,7 +185,7 @@ class Fit:
         """§9: the lists drawn anew, one level at a time, and cut back to their size."""
         if state.paths.idx is None:
             return state
-        return lists.resample(state, self.y, self.scales, self.T(t), self.draw(), self.c.paths)
+        return self.k.lists.resample(state, self.y, self.scales, self.T(t), self.draw(), self.c.paths, replace=self.c.replace, heaviest=self.c.keep)
 
     def rehomed(self, state: State, level: int, k: int, t: float) -> State:
         """After an atom of a level is removed: the lists are redrawn on that level, where
@@ -164,12 +193,12 @@ class Fit:
         if state.paths.idx is None:
             return state
         width = int(state.paths.chains.shape[1])
-        return lists.resample(state, self.y, self.scales, self.T(t), self.draw(), width, levels=(level,))
+        return self.k.lists.resample(state, self.y, self.scales, self.T(t), self.draw(), width, levels=(level,), replace=self.c.replace, heaviest=self.c.keep)
 
     # --- §3 and §2 -----------------------------------------------------------------------
 
     def descend(self, state: State, t: float) -> tuple[State, int]:
-        out, _, steps, _ = descend(
+        out, _, steps, _ = self.k.descend(
             state, self.y, self.scales, self.T(t), self.T(self.c.tol), jnp.asarray(self.c.max_steps)
         )
         self.descents += 1
@@ -177,7 +206,7 @@ class Fit:
         return out, int(steps)
 
     def evaluate(self, state: State, t: float) -> Eval:
-        nll, rest, valid = laplace(packed(state), self.y, self.scales, self.T(t))
+        nll, rest, valid = self.k.laplace(self.k.packed(state), self.y, self.scales, self.T(t))
         return Eval(nll, float(rest), bool(valid))
 
     def difference(self, new: Eval, old: Eval) -> tuple[float, float]:
@@ -192,7 +221,7 @@ class Fit:
         (§4.4, within a level), if any."""
         if self.cands is not None and self.cands[0] == id(state) and self.cands[1] == t:
             return self.cands[2]
-        sp = moves.splits(state, self.y, self.scales, self.T(t))
+        sp = self.k.moves.splits(state, self.y, self.scales, self.T(t))
         out = []
         for lv in range(self.L):
             entry: dict = {"split": None, "ghost": None, "m0": sp[lv].m0, "g": sp[lv].g}
@@ -208,7 +237,7 @@ class Fit:
             ]  # fmt: skip
             if entry["splits"]:
                 entry["split"] = entry["splits"][0]
-            gh = moves.ghosts(
+            gh = self.k.moves.ghosts(
                 state, self.y, self.scales, self.T(t), self.T(self.c.ghost_tol),
                 level=lv, starts=min(self.c.starts, self.n), max_steps=self.c.ghost_steps,
             )  # fmt: skip
@@ -229,16 +258,16 @@ class Fit:
         listed = state.paths.idx is not None
         out = []
         for lv, entry in enumerate(self.candidates(state, t)):
-            slot = moves.free_slot(state, lv)
+            slot = self.k.moves.free_slot(state, lv)
             for s in entry["splits"] if self.c.every_split else entry["splits"][:1]:
-                new = moves.with_split(state, lv, s["k"], slot, s["v"], s["a"])
-                new = lists.twinned(new, lv, s["k"], slot) if listed else new
+                new = self.k.moves.with_split(state, lv, s["k"], slot, s["v"], s["a"])
+                new = self.k.lists.twinned(new, lv, s["k"], slot) if listed else new
                 note = {"atom": s["k"], "excess": s["excess"], "a": s["a"], "dF_split": s["gain"]}
                 out.append(Proposal("split", lv, new, (slot, s["k"]), note))
             if entry["ghost"]:
                 g = entry["ghost"]
-                new = moves.with_ghost(state, lv, slot, g["theta"], g["eps"])
-                new = lists.twinned(new, lv, None, slot) if listed else new
+                new = self.k.moves.with_ghost(state, lv, slot, g["theta"], g["eps"])
+                new = self.k.lists.twinned(new, lv, None, slot) if listed else new
                 out.append(Proposal("insert", lv, new, (slot,), {"logg": g["logg"], "eps": g["eps"]}))
         return out
 
@@ -252,8 +281,8 @@ class Fit:
                 continue
             w = np.where(on, np.asarray(state.w[lv]), np.inf)
             k = int(np.argmin(w))
-            out.append(Proposal("remove", lv, self.rehomed(moves.without(state, lv, k), lv, k, t), (), {"atom": int(k), "points": float(w[k] * self.n)}))
-            sep = np.asarray(moves.separations(state, self.scales, level=lv))
+            out.append(Proposal("remove", lv, self.rehomed(self.k.moves.without(state, lv, k), lv, k, t), (), {"atom": int(k), "points": float(w[k] * self.n)}))
+            sep = np.asarray(self.k.moves.separations(state, self.scales, level=lv))
             a, b = np.unravel_index(int(np.argmin(sep)), sep.shape)
             out.append(Proposal("merge", lv, self.merged(state, lv, int(a), int(b)), (), {"atom": int(a), "sep_over_t": float(sep[a, b] / t)}))
         return out
@@ -266,6 +295,14 @@ class Fit:
         won, won_delta = None, 0.0
         for p in proposals:
             st, steps = self.descend(p.state, t)
+            whole = all(bool(jnp.all(jnp.isfinite(a))) for a in (*st.theta, *st.w))  # a descent can fail in float32
+            if self.c.keep and whole and st.paths.idx is not None and int(st.paths.chains.shape[1]) > self.c.paths:
+                # the state is judged on the lists it would keep (Constants.keep): its heaviest
+                # paths on the level of the move, as many as a list holds
+                st = self.k.lists.resample(st, self.y, self.scales, self.T(t), self.draw(), self.c.paths,
+                                           levels=(p.level,), heaviest=True)  # fmt: skip
+                st, more = self.descend(st, t)
+                steps += more
             verdict = None
             # §4.3.2: the new atom lost its weight, or merged with another.  An atom of any
             # level that lost its weight in the trial counts too: the determinant is invalid
@@ -273,10 +310,10 @@ class Fit:
             # cycles between creating an atom that takes over another's data and removing the
             # one left empty
             least = min(float(np.asarray(w)[np.asarray(o)].min()) for w, o in zip(st.w, st.on, strict=True))
-            if least * self.n < self.c.lost:
+            if least * self.n < self.lost:
                 verdict = "lost"
             elif p.slots:
-                sep = np.asarray(moves.separations(st, self.scales, level=p.level))
+                sep = np.asarray(self.k.moves.separations(st, self.scales, level=p.level))
                 if sep[p.slots[0]].min() < self.c.merged * t:
                     verdict = "merged"
             row = {"t": t, "try": p.kind, "level": p.level, "K": counts(st), "steps": steps, **p.note}
@@ -314,19 +351,63 @@ class Fit:
                 continue
             w = np.where(on, np.asarray(state.w[lv]), np.inf)
             k = int(np.argmin(w))
-            if w[k] * self.n < self.c.lost:
+            if w[k] * self.n < self.lost:
                 self.record(t=t, forced="remove", level=lv, points=round(float(w[k] * self.n), 4))
-                return self.rehomed(moves.without(state, lv, k), lv, k, t)
-            sep = np.asarray(moves.separations(state, self.scales, level=lv))
+                return self.rehomed(self.k.moves.without(state, lv, k), lv, k, t)
+            sep = np.asarray(self.k.moves.separations(state, self.scales, level=lv))
             a, b = np.unravel_index(int(np.argmin(sep)), sep.shape)
             if sep[a, b] < self.c.merged * t:
                 self.record(t=t, forced="merge", level=lv, sep_over_t=round(float(sep[a, b] / t), 5))
                 return self.merged(state, lv, int(a), int(b))
         return None
 
+    def broken(self, state: State, t: float) -> bool:
+        """Whether ``mend`` would change the state: an atom has lost its weight, or two have
+        merged."""
+        for lv in range(self.L):
+            on = np.asarray(state.on[lv])
+            if on.sum() < 2:
+                continue
+            if np.where(on, np.asarray(state.w[lv]), np.inf).min() * self.n < self.lost:
+                return True
+            if np.asarray(self.k.moves.separations(state, self.scales, level=lv)).min() < self.c.merged * t:
+                return True
+        return False
+
+    def renewed(self, state: State, base: Eval, t: float) -> tuple[State, Eval, int]:
+        """``Constants.keep``: the lists of a descended state, updated if that is no loss.  The
+        lists become the heaviest paths among their own and their neighbours (``refreshed``:
+        at the state as it is this loses no listed mass), the state is descended on them and
+        judged; the result is taken unless ``−log Z_t`` is higher than ``base`` (that of the
+        state on the lists it has), or the determinant is lost, or an atom is lost or merged
+        that was not before.  Returns the state, its evaluation and the steps descended."""
+        if state.paths.idx is None:
+            return state, base, 0
+        new = self.refreshed(state, t)
+        old_p, new_p = state.paths, new.paths
+        if old_p.idx.shape == new_p.idx.shape and old_p.lab.shape == new_p.lab.shape and bool(
+            jnp.all(old_p.idx == new_p.idx) & jnp.all(old_p.lab == new_p.lab) & jnp.all(old_p.use == new_p.use)
+        ):
+            return state, base, 0  # the same lists
+        new, steps = self.descend(new, t)
+        row: dict = {"t": t, "lists": "taken", "K": counts(new), "steps": steps, "rows": int(np.asarray(new.paths.use).sum())}
+        ev = None
+        if self.broken(new, t) and not self.broken(state, t):
+            row["lists"] = "kept: an atom lost or merged"
+        else:
+            ev = self.evaluate(new, t)
+            d_nll, d_rest = self.difference(ev, base)
+            row.update(d_nll=round(d_nll, 3), d_rest=round(d_rest, 3), delta=round(d_nll + d_rest, 3))
+            if base.valid and not ev.valid:
+                row["lists"] = "kept: no determinant"
+            elif base.valid and d_nll + d_rest > 0:
+                row["lists"] = "kept: higher"
+        self.record(**row)
+        return (new, ev, steps) if row["lists"] == "taken" else (state, base, 0)
+
     def merged(self, state: State, level: int, a: int, b: int) -> State:
-        new = moves.merged(state, level, a, b)
-        return lists.moved(new, level, b, a) if state.paths.idx is not None else new
+        new = self.k.moves.merged(state, level, a, b)
+        return self.k.lists.moved(new, level, b, a) if state.paths.idx is not None else new
 
     # --- §6 --------------------------------------------------------------------------------
 
@@ -337,8 +418,14 @@ class Fit:
         if self.stable == (id(state), t):
             return state, False
         any_accepted = False
-        state, steps = self.descend(self.refreshed(self.roomy(state, t), t), t)
-        base = self.evaluate(state, t)
+        if self.c.keep:  # the lists the state has are kept unless their update is no loss
+            state, steps = self.descend(self.roomy(state, t), t)
+            base = self.evaluate(state, t)
+            state, base, more = self.renewed(state, base, t)
+            steps += more
+        else:
+            state, steps = self.descend(self.refreshed(self.roomy(state, t), t), t)
+            base = self.evaluate(state, t)
         while True:
             self.record(state, t=t, K=counts(state), steps=steps, nll=round(float(jnp.sum(base.nll)), 2),
                         rest=round(base.rest, 2), valid=base.valid)  # fmt: skip
@@ -360,8 +447,11 @@ class Fit:
             state, base = won
             steps = 0
             any_accepted = True
+            listed = state.paths.idx is not None
             state = self.roomy(state, t)
-            if state.paths.idx is not None:
+            if self.c.keep and listed:
+                state, base, steps = self.renewed(state, base, t)
+            elif state.paths.idx is not None:
                 state, steps = self.descend(self.refreshed(state, t), t)
                 base = self.evaluate(state, t)
         self.stable = (id(state), t)
@@ -374,7 +464,7 @@ class Fit:
         """§7.1."""
         cov = np.cov(np.asarray(self.y, dtype=np.float64).T)
         t = float(np.linalg.eigvalsh(np.atleast_2d(cov))[-1])
-        state = initial(self.L, self.d, self.cap, self.dtype)
+        state = self.k.initial(self.L, self.d, self.cap, self.dtype)
         while True:
             state, _ = self.descend(state, t)
             if not self.has_candidate(state, t):
@@ -388,12 +478,12 @@ class Fit:
             return t
         root = 0.0
         for lv, entry in enumerate(self.candidates(state, t)):
-            r = moves.split_root(entry["m0"], entry["g"], state.on[lv], self.T(self.sigma2), self.T(t), self.d)
+            r = self.k.moves.split_root(entry["m0"], entry["g"], state.on[lv], self.T(self.sigma2), self.T(t), self.d)
             root = max(root, float(r))
         tj = t * math.exp(-self.dlogt)
         while tj >= max(root, self.sigma2):  # the step lattice
             for lv in range(self.L):
-                gh = moves.ghosts(
+                gh = self.k.moves.ghosts(
                     state, self.y, self.scales, self.T(tj), self.T(self.c.ghost_tol),
                     level=lv, starts=min(self.c.starts, self.n), max_steps=self.c.ghost_steps,
                 )  # fmt: skip
@@ -415,7 +505,8 @@ class Fit:
         cap = tuple(int(v.shape[0]) for v in w)
         if math.prod(cap) <= self.c.every:
             return State(theta, w, on, every_path(cap))
-        return lists.fresh(State(theta, w, on, None), self.y, self.scales, self.T(t), self.draw(), self.c.paths, self.c.tol)
+        return self.k.lists.fresh(State(theta, w, on, None), self.y, self.scales, self.T(t), self.draw(), self.c.paths, self.c.tol,
+                                  replace=self.c.replace, heaviest=self.c.keep)  # fmt: skip
 
     def run(self, resume: tuple[State, float] | None = None) -> State:
         """§8.  ``resume``: a state of an earlier fit and its ``t``; the loop at fixed ``t`` is
