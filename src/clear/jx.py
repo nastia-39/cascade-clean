@@ -1,0 +1,261 @@
+"""The typed boundary to JAX.
+
+JAX annotates some of its functions with partially unknown types, which pyright's strict mode
+reports at every call.  This file is the one place that calls those functions: the checks for
+unknown types are off here only, and every wrapper has a precise signature, so that they stay
+on everywhere else.
+
+Only what the package uses is wrapped.  A new JAX call that strict mode refuses is added here,
+not silenced where it is used.
+"""
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false
+# pyright: reportUnknownArgumentType=false, reportUnknownLambdaType=false
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from typing import Any
+
+import jax
+import jax.flatten_util
+import jax.numpy as jnp
+from jax import Array
+from jaxtyping import Float, PRNGKeyArray
+
+__all__ = [
+    "DTypeLike",
+    "Scalar",
+    "arange",
+    "asarray",
+    "categorical_logits",
+    "cholesky",
+    "eigh",
+    "einsum",
+    "epsilon",
+    "eye",
+    "flatnonzero",
+    "grid",
+    "jvp",
+    "key",
+    "logsumexp",
+    "lstsq",
+    "normal",
+    "ones",
+    "pad_rows",
+    "ravel",
+    "scan",
+    "segment_sum",
+    "singular",
+    "solve_triangular",
+    "split_key",
+    "tree_add",
+    "tree_index",
+    "tree_leaves",
+    "tree_scale",
+    "tree_vdot",
+    "tree_zeros_like",
+    "unique_rows",
+    "value_and_grad",
+    "vjp",
+    "vmap",
+    "zeros",
+]
+
+type Scalar = Float[Array, ""]
+"""A 0-d floating-point array: a log density, a scale, a variance."""
+
+type DTypeLike = Any
+"""Anything ``jnp`` accepts as a dtype."""
+
+
+# ------------------------------------------------------------------------- transforms
+def vmap[**A, R](f: Callable[A, R], in_axes: Any = 0, out_axes: Any = 0) -> Callable[A, R]:
+    """``jax.vmap``, typed as keeping the signature: the type of a pytree does not change when
+    every leaf gains a leading axis."""
+    return jax.vmap(f, in_axes=in_axes, out_axes=out_axes)
+
+
+def value_and_grad[P](f: Callable[[P], Scalar]) -> Callable[[P], tuple[Scalar, P]]:
+    """``x ↦ (f(x), df(x))`` in one reverse pass.  The partials have the pytree shape of ``x``:
+    they are a covector, not yet a gradient."""
+    return jax.value_and_grad(f)
+
+
+def jvp[P, R](f: Callable[[P], R], x: P, dx: P) -> tuple[R, R]:
+    """Forward mode: ``(f(x), df(x)[dx])`` for a velocity ``dx`` shaped like ``x``."""
+    return jax.jvp(f, (x,), (dx,))
+
+
+def vjp[P, R](f: Callable[[P], R], x: P) -> tuple[R, Callable[[R], P]]:
+    """Reverse mode: ``(f(x), ξ ↦ df(x)ᵀ ξ)`` for a covector ``ξ`` shaped like ``f(x)``."""
+    value, pullback = jax.vjp(f, x)
+    return value, lambda xi: pullback(xi)[0]
+
+
+def scan[C, X, Y](f: Callable[[C, X], tuple[C, Y]], init: C, xs: X) -> tuple[C, Y]:
+    """``jax.lax.scan``: ``f`` folded over the leading axis of ``xs``, carrying ``C``; the last
+    carry and the outputs stacked."""
+    return jax.lax.scan(f, init, xs)
+
+
+# ---------------------------------------------------------------------------- pytrees
+def tree_leaves(tree: object) -> list[Array]:
+    """The array leaves of a pytree."""
+    return jax.tree.leaves(tree)
+
+
+def tree_index[T](batch: T, index: int | Array) -> T:
+    """One element of a batched pytree: ``index`` on the leading axis of every leaf."""
+    return jax.tree.map(lambda leaf: leaf[index], batch)
+
+
+def tree_zeros_like[T](tree: T) -> T:
+    """A pytree of zeros with the structure and shapes of ``tree``."""
+    return jax.tree.map(jnp.zeros_like, tree)
+
+
+def tree_add[T](a: T, b: T) -> T:
+    """Leaf-wise ``a + b``."""
+    return jax.tree.map(jnp.add, a, b)
+
+
+def tree_scale[T](c: float | Array, tree: T) -> T:
+    """Leaf-wise ``c · tree``."""
+    return jax.tree.map(lambda leaf: c * leaf, tree)
+
+
+def tree_vdot(a: object, b: object) -> Scalar:
+    """The sum of the leaf-wise inner products of two pytrees of the same structure."""
+    return sum(tree_leaves(jax.tree.map(jnp.vdot, a, b)), start=jnp.zeros(()))
+
+
+def ravel[P](tree: P) -> tuple[Array, Callable[[Array], P]]:
+    """A pytree of arrays as one vector, with the inverse map."""
+    flat, unravel = jax.flatten_util.ravel_pytree(tree)
+    return flat, unravel
+
+
+# ----------------------------------------------------------------------------- arrays
+def zeros(shape: Sequence[int], dtype: DTypeLike = None) -> Array:
+    """``jnp.zeros``."""
+    return jnp.zeros(tuple(shape), dtype=dtype)
+
+
+def ones(shape: Sequence[int], dtype: DTypeLike = None) -> Array:
+    """``jnp.ones``."""
+    return jnp.ones(tuple(shape), dtype=dtype)
+
+
+def asarray(values: object, dtype: DTypeLike = None) -> Array:
+    """``jnp.asarray``."""
+    return jnp.asarray(values, dtype=dtype)
+
+
+def arange(n: int) -> Array:
+    """``0, …, n − 1`` as integers."""
+    return jnp.arange(n)
+
+
+def pad_rows(a: Array, rows: int) -> Array:
+    """``a`` ``(m, n)`` with ``rows`` rows of zeros after its own."""
+    return jnp.pad(a, ((0, rows), (0, 0)))
+
+
+def eye(n: int, dtype: DTypeLike = None) -> Array:
+    """``jnp.eye``."""
+    return jnp.eye(n, dtype=dtype)
+
+
+def lstsq(a: Array, b: Array) -> Array:
+    """The least-squares solution of ``a x = b`` of smallest norm."""
+    return jnp.linalg.lstsq(a, b)[0]
+
+
+def singular(a: Array) -> tuple[Array, Array]:
+    """The singular values (descending) and the right singular vectors (as rows) of ``a``
+    ``(m, n)`` with ``m ≥ n``, by way of its triangular factor."""
+    _, values, vectors = jnp.linalg.svd(jnp.linalg.qr(a, mode="r"), full_matrices=False)
+    return values, vectors
+
+
+def epsilon(dtype: DTypeLike) -> float:
+    """The spacing of the floating-point numbers of ``dtype`` at one."""
+    return float(jnp.finfo(dtype).eps)
+
+
+def einsum(subscripts: str, *operands: Array) -> Array:
+    """``jnp.einsum`` with its subscripts as a string."""
+    return jnp.einsum(subscripts, *operands)
+
+
+def segment_sum(data: Array, segments: Array, count: int) -> Array:
+    """``(count, …)``: the rows of ``data`` summed by their entry of ``segments``."""
+    return jax.ops.segment_sum(data, segments, count)
+
+
+def grid(sizes: Sequence[int]) -> Array:
+    """``(Π sizes, len(sizes))`` integers: every tuple ``(k_1, …, k_L)`` with ``k_l < sizes_l``,
+    the last entry changing fastest."""
+    return jnp.stack(jnp.meshgrid(*[jnp.arange(n) for n in sizes], indexing="ij"), -1).reshape(
+        -1, len(sizes)
+    )
+
+
+def flatnonzero(flags: Array) -> Array:
+    """The places where ``flags`` ``(n,)`` holds.  Their number is read from the values, so
+    this is not for compiled code."""
+    return jnp.flatnonzero(flags)
+
+
+def unique_rows(rows: Array) -> tuple[Array, Array]:
+    """For integers ``(n, k)``: the place of the first row of each kind ``(kinds,)``, and the
+    kind of every row ``(n,)``.  The number of kinds is read from the values, so this is not
+    for compiled code."""
+    _, first, kind = jnp.unique(rows, axis=0, return_index=True, return_inverse=True)
+    return first, kind.reshape(-1)
+
+
+def eigh(a: Array) -> tuple[Array, Array]:
+    """``jnp.linalg.eigh``: the eigenvalues, ascending, and the eigenvectors as columns."""
+    values, vectors = jnp.linalg.eigh(a)
+    return values, vectors
+
+
+def cholesky(a: Array) -> Array:
+    """``jnp.linalg.cholesky``: the lower-triangular factor."""
+    return jnp.linalg.cholesky(a)
+
+
+def solve_triangular(lower: Array, b: Array, transposed: bool = False) -> Array:
+    """``lower⁻¹ b``, or ``lower⁻ᵀ b`` if ``transposed``, for a lower-triangular factor."""
+    return jax.lax.linalg.triangular_solve(
+        lower, b, left_side=True, lower=True, transpose_a=transposed
+    )
+
+
+def logsumexp(a: Array) -> Scalar:
+    """``log Σ exp(a)`` over all entries, computed stably."""
+    return jax.nn.logsumexp(a)
+
+
+# ----------------------------------------------------------------------------- random
+def key(seed: int) -> PRNGKeyArray:
+    """``jax.random.key``: a PRNG key from an integer seed."""
+    return jax.random.key(seed)
+
+
+def split_key(key: PRNGKeyArray, n: int) -> PRNGKeyArray:
+    """``jax.random.split``: ``n`` keys with a leading axis."""
+    return jax.random.split(key, n)
+
+
+def normal(key: PRNGKeyArray, shape: Sequence[int], dtype: DTypeLike = None) -> Array:
+    """``jax.random.normal``: standard normal samples of the given shape."""
+    return jax.random.normal(key, tuple(shape), dtype=dtype or float)
+
+
+def categorical_logits(key: PRNGKeyArray, logits: Array) -> Array:
+    """``jax.random.categorical``: one draw of ``k`` with probability ``softmax(logits)_k``.
+    An entry of ``−inf`` is never drawn."""
+    return jax.random.categorical(key, logits)
