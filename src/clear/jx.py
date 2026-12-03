@@ -36,6 +36,7 @@ __all__ = [
     "eye",
     "flatnonzero",
     "grid",
+    "jacobian",
     "jvp",
     "key",
     "logsumexp",
@@ -91,6 +92,11 @@ def value_and_grad[P](f: Callable[[P], Scalar]) -> Callable[[P], tuple[Scalar, P
 def jvp[P, R](f: Callable[[P], R], x: P, dx: P) -> tuple[R, R]:
     """Forward mode: ``(f(x), df(x)[dx])`` for a velocity ``dx`` shaped like ``x``."""
     return jax.jvp(f, (x,), (dx,))
+
+
+def jacobian(f: Callable[[Array], Array], x: Array) -> Array:
+    """``∂f / ∂x`` at ``x`` for a map between arrays, by forward mode: ``f(x).shape + x.shape``."""
+    return jax.jacfwd(f)(x)
 
 
 def vjp[P, R](f: Callable[[P], R], x: P) -> tuple[R, Callable[[R], P]]:
