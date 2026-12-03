@@ -39,6 +39,8 @@ __all__ = [
     "jvp",
     "key",
     "logsumexp",
+    "logsumexp_last",
+    "lower_triangle",
     "lstsq",
     "normal",
     "ones",
@@ -49,6 +51,7 @@ __all__ = [
     "singular",
     "solve_triangular",
     "split_key",
+    "top",
     "tree_add",
     "tree_index",
     "tree_leaves",
@@ -202,6 +205,18 @@ def grid(sizes: Sequence[int]) -> Array:
     )
 
 
+def top(values: Array, count: int) -> tuple[Array, Array]:
+    """Along the last axis: the ``count`` largest values, in falling order, and their places.
+    Of equal values the one that comes first is taken first."""
+    best, places = jax.lax.top_k(values, count)
+    return best, places
+
+
+def lower_triangle(n: int) -> Array:
+    """``(n, n)`` booleans: entry ``(i, j)`` holds where ``j < i``."""
+    return jnp.tril(jnp.ones((n, n), dtype=bool), k=-1)
+
+
 def flatnonzero(flags: Array) -> Array:
     """The places where ``flags`` ``(n,)`` holds.  Their number is read from the values, so
     this is not for compiled code."""
@@ -237,6 +252,11 @@ def solve_triangular(lower: Array, b: Array, transposed: bool = False) -> Array:
 def logsumexp(a: Array) -> Scalar:
     """``log Σ exp(a)`` over all entries, computed stably."""
     return jax.nn.logsumexp(a)
+
+
+def logsumexp_last(a: Array) -> Array:
+    """``log Σ exp(a)`` along the last axis, computed stably."""
+    return jax.nn.logsumexp(a, axis=-1)
 
 
 # ----------------------------------------------------------------------------- random
