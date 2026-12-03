@@ -1,32 +1,39 @@
 """The affine rule's position step on lists of paths: every level in turn, each solved given the
 others (ALGORITHM.md §3, last paragraph), in compiled code at fixed shapes.
 
-For the atom ``k`` of level ``l``, with the atoms of the other levels held, the step solves
+**The lists as a tree.**  Entries that share their atoms up to and including a level form a
+group (``PrefixGroups``); the groups of a level lie inside those of the level before, so they
+are the nodes of a tree, with the list entries as its leaves.  The state after a level is the
+same for all entries of a group: one vector ``x_g`` per node.
 
-    G_k δ = ξ_k,    G_k V = (s² / t) Σ_e r_e D_eᵀ D_e V ũ_e ũ_eᵀ + λ V,
+**What lies below a node, as a quadratic.**  With the responsibilities held, the fit of the
+entries of a group depends on the state at the node through their endpoints, which are affine
+in it: ``e = D_e x_g + c_e``.  A move ``δ`` of that state therefore changes the fit by
 
-the sum over the list entries ``e`` through ``k``: ``ũ_e = (1, x_e)`` with ``x_e`` the input
-state of the level on the entry's path, and ``D_e`` what the later levels do to a move of the
-state after the level.  Three facts keep this cheap.
+    (U_gᵀ δ − ½ δᵀ M_g δ) / t,
+    M_g = Σ_{e ∈ g} r_e D_eᵀ D_e,        U_g = Σ_{e ∈ g} r_e D_eᵀ (y_e − e_e).
 
-**Entries that share their atoms up to a level share its states.**  ``x_e`` depends only on the
-atoms before the level, so ``ũ`` is one vector per group of entries with the same atoms up to
-and including the level (``PrefixGroups``), and the entries enter ``G`` only through one small
-matrix per group, ``M_g = Σ_{e ∈ g} r_e D_eᵀ D_e``:
+``M_g`` (``d × d``) and ``U_g`` (``d``) are all that the data below a node say about it.  They
+come from those of its children: a child ``g'`` through the atom ``k'`` of the next level has
+``x_{g'} = T_{k'} x_g + s b_{k'}`` with ``T = I + s A``, so
 
-    G_k V = (s² / t) Σ_{g ∋ k} M_g V ũ_g ũ_gᵀ + λ V.
+    M_g = Σ_{g' in g} T_{k'}ᵀ M_{g'} T_{k'},        U_g = Σ_{g' in g} T_{k'}ᵀ U_{g'},
 
-The groups are found from the lists alone, by sorting, with a number of groups bounded by a
-capacity chosen beforehand; they change when the lists do, not at every step.
+from the leaves up, once per sweep.  No matrix is ever made per list entry.
 
-**``G`` is applied, not formed.**  The system is solved by conjugate gradients on the product
-above (``linear.conjugate_solved``), which costs a pass over the groups, not over the entries.
-On the last level ``D = I`` and ``G_k`` is one small matrix, the same for every row of the atom,
+**One level.**  For the atom ``k`` of a level, with ``ũ_g = (1, x)`` of the input state of the
+node's parent, the step solves ``G_k δ = ξ_k`` with
+
+    G_k V = (s² / t) Σ_{g ∋ k} M_g V ũ_g ũ_gᵀ + λ V,      ξ_k = (s / t) Σ_{g ∋ k} U_g ũ_gᵀ − λ Θ_k.
+
+``G`` is applied, not formed: the system is solved by conjugate gradients on that product
+(``linear.conjugate_solved``), a pass over the nodes of the level.  On the last level every
+``D`` is the identity and ``G_k`` is one small matrix, the same for every row of the atom,
 which is solved directly.
 
-**The later levels are looked at once.**  Going through the levels in their order, ``D`` of a
-level depends on levels that have not moved yet, so every ``D`` is computed once at the start;
-the states and the endpoints are carried forward as each level moves.
+**Going forward.**  The levels are taken in their order, so ``M`` of a level, which depends on
+the later ones, is still right when the level is reached.  ``U`` is brought up to date there:
+the earlier levels have moved the node's state by ``Δ_g``, and ``U_g`` becomes ``U_g − M_g Δ_g``.
 
 As in ``clear.affine``, each level works in coordinates ``Φ = Θ Q``, ``f = Qᵀ ũ`` rotated to
 the directions its input states span, with exact zeros where they span nothing.
@@ -162,50 +169,75 @@ def affine_sweep[Y](
     room = [level.slots for level in cascade.levels]
     identity = jx.eye(dimension, data.dtype)
     nothing = jx.zeros((1, dimension), data.dtype)  # the state before the first level
+    last = depth - 1
 
-    # ---- what the later levels do to a move, once: D of every level but the last
-    def turned(level: int) -> Array:
-        """``(entries, d, d)``: ``I + s_l A_l`` of the atom of each entry."""
-        matrices = Affine.matrix(cascade.levels[level].atoms)[slots[:, level]]
-        return identity + scales[level] * matrices
+    def turned(level: int, atoms: Array) -> Array:
+        """``T = I + s_l A_l`` of the given atoms of ``level``, ``(…, d, d)``."""
+        return identity + scales[level] * Affine.matrix(atoms)
 
-    def further(downstream: Array, level: int) -> Array:
-        return downstream @ turned(level)
-
-    if depth > 1:
-        backwards = itertools.accumulate(
-            range(depth - 2, 0, -1), further, initial=turned(depth - 1)
-        )
-        downstreams = list(backwards)[::-1]
-    else:
-        downstreams = []
-
-    # ---- the states after every level but the last, per group, and the endpoints, as they are
+    # ---- the states after every level but the last, per node, and the endpoints, as they are
     def moved_by(level: int, atoms: Array, inputs: Array) -> Array:
-        """``(capacity, d)``: the state after ``level`` of every group, from the input state
-        of its group at the level before."""
+        """``(capacity, d)``: the state after ``level`` at every node of it, from the input
+        states ``(capacity, d)`` there."""
         own = atoms[groups.atom[level]]
         step = Affine.offset(own) + jx.einsum("gij,gj->gi", Affine.matrix(own), inputs)
         return inputs + scales[level] * step
 
     def inputs_of(level: int, after: Array) -> Array:
-        """``(capacity, d)``: the input state of ``level`` of every group of that level."""
+        """``(capacity, d)``: the input state of ``level`` at every node of it, from the
+        states after the level before."""
         return after[groups.before[level]]
 
     def forward(after: Array, level: int) -> Array:
         return moved_by(level, cascade.levels[level].atoms, inputs_of(level, after))
 
-    present = list(itertools.accumulate(range(depth - 1), forward, initial=nothing))
-    last = depth - 1
-    entering = present[last][groups.group[last - 1]] if last else jx.zeros(seen.shape, seen.dtype)
-    own = cascade.levels[last].atoms[slots[:, last]]
-    final = Affine.offset(own) + jx.einsum("eij,ej->ei", Affine.matrix(own), entering)
-    endpoints = entering + scales[last] * final
+    present = list(itertools.accumulate(range(last), forward, initial=nothing))
+
+    def leaves(after: Array) -> tuple[Array, Array, Array]:
+        """For the last level, from the states ``after`` the level before: the node before
+        and atom of every entry as one number, and per such pair the mass ``Σ r`` and the
+        residuals ``Σ r (y − e)``; ``(capacity · slots,)``, ``(capacity, slots)`` and
+        ``(capacity, slots, d)``."""
+        capacity, count = groups.before_capacity(last), room[last]
+        before = groups.group[last - 1] if last else jx.zeros(weights.shape, int)
+        entering = after[before]
+        own = cascade.levels[last].atoms[slots[:, last]]
+        step = Affine.offset(own) + jx.einsum("eij,ej->ei", Affine.matrix(own), entering)
+        residuals = weights[:, None] * (seen - entering - scales[last] * step)
+        pair = before * count + slots[:, last]
+        masses = jx.segment_sum(weights, pair, capacity * count).reshape(capacity, count)
+        sums = jx.segment_sum(residuals, pair, capacity * count).reshape(capacity, count, -1)
+        return pair, masses, sums
+
+    # ---- what lies below every node, from the leaves up: M and U of every level but the last
+    def below_last() -> tuple[Array, Array]:
+        _, masses, sums = leaves(present[last])
+        turns = turned(last, cascade.levels[last].atoms)  # (slots, d, d)
+        squares = jx.einsum("kji,kjl->kil", turns, turns).reshape(room[last], -1)
+        curvature = (masses @ squares).reshape(-1, dimension, dimension)
+        return curvature, jx.einsum("kji,gkj->gi", turns, sums)
+
+    def above(lower: tuple[Array, Array], level: int) -> tuple[Array, Array]:
+        """``M`` and ``U`` of ``level`` from those of the next."""
+        curvature, pull = lower
+        turns = turned(level + 1, cascade.levels[level + 1].atoms[groups.atom[level + 1]])
+        parent, capacity = groups.before[level + 1], groups.capacities[level]
+        lifted = jx.einsum("gji,gjk,gkl->gil", turns, curvature, turns)
+        return (
+            jx.segment_sum(lifted, parent, capacity),
+            jx.segment_sum(jx.einsum("gji,gj->gi", turns, pull), parent, capacity),
+        )
+
+    if last:
+        upwards = itertools.accumulate(range(last - 2, -1, -1), above, initial=below_last())
+        below = list(upwards)[::-1]  # of the levels 0, …, L − 2
+    else:
+        below = []
 
     # ---- one level
     def coordinates(level: int, inputs: Array) -> tuple[Array, Array]:
         """``Q`` ``(d + 1, m)`` and ``f = Qᵀ ũ`` ``(capacity, m)`` for the input states of the
-        groups before ``level``: the ``m`` directions they can span at most."""
+        nodes before ``level``: the ``m`` directions they can span at most."""
         if level == 0:
             return jx.eye(dimension + 1, data.dtype)[:, :1], jx.ones((1, 1), data.dtype)
         capacity = groups.before_capacity(level)
@@ -217,54 +249,44 @@ def affine_sweep[Y](
         return basis[:, -kept:], (vectors @ basis[:, -kept:]) * (values[-kept:] > resolution)
 
     def stepped(
-        state: tuple[tuple[Array, ...], Array, Array, tuple[Array, ...]], level: int
-    ) -> tuple[tuple[Array, ...], Array, Array, tuple[Array, ...]]:
-        atoms, after, ends, products = state
+        state: tuple[tuple[Array, ...], Array, tuple[Array, ...]], level: int
+    ) -> tuple[tuple[Array, ...], Array, tuple[Array, ...]]:
+        atoms, after, products = state
         scale, count = scales[level], room[level]
         basis, states = coordinates(level, after)
         held = cascade.levels[level].atoms @ basis  # Φ (slots, d, m)
-        residuals = weights[:, None] * (seen - ends)
 
         if level == last:  # D = I: per atom one (m x m) system, the same for every row
-            before = groups.group[level - 1] if level else jx.zeros(weights.shape, int)
-            capacity = groups.before_capacity(level)
-            pair = before * count + slots[:, level]
-            masses = jx.segment_sum(weights, pair, capacity * count).reshape(capacity, count)
-            sums = jx.segment_sum(residuals, pair, capacity * count)
+            _, masses, sums = leaves(after)
+            capacity, width = states.shape
             squares = (states[:, :, None] * states[:, None, :]).reshape(capacity, -1)
-            width = states.shape[1]
             gram = scale**2 * (masses.T @ squares).reshape(count, width, width)
-            fit = scale * jx.einsum("gkd,gm->kdm", sums.reshape(capacity, count, -1), states)
+            fit = scale * jx.einsum("gkd,gm->kdm", sums, states)
             right = fit - shift * held
             rows = solved_by_eigenvalues(gram, shift, jnp.swapaxes(right, 1, 2))
             changed = held + jnp.swapaxes(rows, 1, 2)
-            return (*atoms, changed @ basis.T), after, ends, products
+            return (*atoms, changed @ basis.T), after, products
 
-        group, atom = groups.group[level], groups.atom[level]
-        downstream, inputs = downstreams[level], inputs_of(level, after)
-        own = states[groups.before[level]]  # f of every group (capacity, m)
-        capacity = groups.capacities[level]
-        pulled = jx.einsum("eij,ei->ej", downstream, residuals)
-        fit = scale * jx.segment_sum(
-            jx.segment_sum(pulled, group, capacity)[:, :, None] * own[:, None, :], atom, count
-        )
-        squared = weights[:, None, None] * jx.einsum("eij,eik->ejk", downstream, downstream)
-        inside = jx.segment_sum(squared, group, capacity)  # M_g (capacity, d, d)
+        atom, inputs = groups.atom[level], inputs_of(level, after)
+        own = states[groups.before[level]]  # f at every node of the level (capacity, m)
+        curvature, pull = below[level]
+        # the earlier levels have moved the nodes' states since U was made
+        drift = moved_by(level, cascade.levels[level].atoms, inputs) - present[level + 1]
+        pulled = pull - jx.einsum("gij,gj->gi", curvature, drift)
+        fit = scale * jx.segment_sum(pulled[:, :, None] * own[:, None, :], atom, count)
 
         def applied(change: Array) -> Array:
-            """``t G V``: through the groups."""
+            """``t G V``: a pass over the nodes of the level."""
             images = jx.einsum("gdm,gm->gd", change[atom], own)
-            weighed = jx.einsum("gde,ge->gd", inside, images)
+            weighed = jx.einsum("gde,ge->gd", curvature, images)
             back = jx.segment_sum(weighed[:, :, None] * own[:, None, :], atom, count)
             return scale**2 * back + shift * change
 
         change, taken, _ = conjugate_solved(applied, fit - shift * held, tolerance, most)
         changed = held + change
-        shifted = scale * jx.einsum("gdm,gm->gd", change[atom], own)  # of the state after
         following = inputs + scale * jx.einsum("gdm,gm->gd", changed[atom], own)
-        ends_now = ends + jx.einsum("eij,ej->ei", downstream, shifted[group])
-        return (*atoms, changed @ basis.T), following, ends_now, (*products, taken)
+        return (*atoms, changed @ basis.T), following, (*products, taken)
 
-    start: tuple[tuple[Array, ...], Array, Array, tuple[Array, ...]] = ((), nothing, endpoints, ())
-    atoms, _, _, products = functools.reduce(stepped, range(depth), start)
+    start: tuple[tuple[Array, ...], Array, tuple[Array, ...]] = ((), nothing, ())
+    atoms, _, products = functools.reduce(stepped, range(depth), start)
     return atoms, jnp.stack(products) if products else jx.zeros((0,), int)
