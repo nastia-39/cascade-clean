@@ -54,7 +54,7 @@ def entries_step(cascade, data, lists, shares):
     weights, seen = shares.reshape(-1), jnp.repeat(data, lists.size, axis=0)
     room = [level.slots for level in cascade.levels]
     entries = PathTable(slots, (), ())
-    variance, precision = cascade.observation.variance, cascade.prior_precision
+    variance, precision = cascade.observation.variance, cascade.prior.precision
 
     def stepped(current, level):
         geometry = AffineGeometry.along(current, entries)

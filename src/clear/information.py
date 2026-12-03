@@ -194,7 +194,7 @@ def level_information[A, Y](
     ``(paths,)`` on them."""
     endpoints = LevelEndpoints(cascade, level, paths)
     information = cascade.observation.information()
-    return SolvedFisher(endpoints, masses, information, cascade.prior_precision)
+    return SolvedFisher(endpoints, masses, information, cascade.prior.precision)
 
 
 def joint_information[A, Y](
@@ -204,7 +204,7 @@ def joint_information[A, Y](
     translation rule)."""
     endpoints = JointEndpoints(cascade, paths)
     information = cascade.observation.information()
-    return SolvedFisher(endpoints, masses, information, cascade.prior_precision)
+    return SolvedFisher(endpoints, masses, information, cascade.prior.precision)
 
 
 def translation_information[Y](
@@ -219,6 +219,6 @@ def translation_information[Y](
         TranslationEndpoints.along(cascade, paths),
         masses,
         observation.information(),
-        cascade.prior_precision,
+        cascade.prior.precision,
         observation.variance,
     )

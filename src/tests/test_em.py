@@ -21,6 +21,7 @@ from clear.em import (  # noqa: E402
     e_step,
     em,
     fitted_capacities,
+    gain,
     level_weights,
     m_step,
     objective,
@@ -107,9 +108,10 @@ def test_steps_do_not_lower_the_objective(sizes):
         new, fits, _ = stepped(fit, data, fitted_capacities(fit.cascade, fit.lists), TIGHT)
         assert bool(fits)
         before = e_step(new.cascade, fit.lists, data)  # on the lists the step was taken on
-        assert float(objective(new.cascade, before)) >= float(fit.objective) - 1e-9
-        assert float(new.objective) >= float(objective(new.cascade, before)) - 1e-9
-        values.append(float(new.objective - fit.objective))
+        between = objective(new.cascade, before)
+        assert float(gain(between, fit.objective)) >= -1e-9
+        assert float(gain(new.objective, between)) >= -1e-9
+        values.append(float(gain(new.objective, fit.objective)))
         fit = new
     assert sum(values) > 1e-3
 
@@ -144,9 +146,9 @@ def test_em_stops_when_a_step_gains_too_little(sizes):
     run = em(cascade, lists, data, TIGHT, stop)
     assert bool(run.fits) and 0 < int(run.steps) < 2000
     assert -1e-9 <= float(run.gain) <= 1e-4
-    assert float(run.fit.objective) > float(begun(cascade, lists, data).objective)
+    assert float(gain(run.fit.objective, begun(cascade, lists, data).objective)) > 0.0
     further, _, _ = stepped(run.fit, data, fitted_capacities(run.fit.cascade, run.fit.lists), TIGHT)
-    assert abs(float(further.objective - run.fit.objective)) <= 1e-4
+    assert abs(float(gain(further.objective, run.fit.objective))) <= 1e-4
 
 
 def test_em_stops_at_the_most_steps():

@@ -344,7 +344,7 @@ def affine_information[Y](
         AffineEndpoints.along(cascade, table, level, geometry, coordinates),
         masses,
         observation.information(),
-        cascade.prior_precision,
+        cascade.prior.precision,
         observation.variance,
         table.before[level],
         table.after[level],

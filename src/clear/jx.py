@@ -31,6 +31,7 @@ __all__ = [
     "categorical_logits",
     "cholesky",
     "compiled",
+    "diagonal",
     "eigh",
     "einsum",
     "epsilon",
@@ -38,8 +39,10 @@ __all__ = [
     "flatnonzero",
     "grid",
     "jacobian",
+    "hessian",
     "jvp",
     "key",
+    "log_factorial",
     "logsumexp",
     "logsumexp_last",
     "lower_triangle",
@@ -59,6 +62,7 @@ __all__ = [
     "tree_add",
     "tree_index",
     "tree_leaves",
+    "tree_map",
     "tree_scale",
     "tree_vdot",
     "tree_where",
@@ -101,6 +105,11 @@ def jacobian(f: Callable[[Array], Array], x: Array) -> Array:
     return jax.jacfwd(f)(x)
 
 
+def hessian(f: Callable[[Array], Scalar], x: Array) -> Array:
+    """``∂²f / ∂x ∂x`` at a vector ``x``, forward mode over reverse: ``(n, n)``."""
+    return jax.hessian(f)(x)
+
+
 def vjp[P, R](f: Callable[[P], R], x: P) -> tuple[R, Callable[[R], P]]:
     """Reverse mode: ``(f(x), ξ ↦ df(x)ᵀ ξ)`` for a covector ``ξ`` shaped like ``f(x)``."""
     value, pullback = jax.vjp(f, x)
@@ -127,6 +136,11 @@ def tree_leaves(tree: object) -> list[Array]:
 def tree_index[T](batch: T, index: int | Array) -> T:
     """One element of a batched pytree: ``index`` on the leading axis of every leaf."""
     return jax.tree.map(lambda leaf: leaf[index], batch)
+
+
+def tree_map[T](f: Callable[[Array], Array], tree: T) -> T:
+    """``f`` applied to every leaf."""
+    return jax.tree.map(f, tree)
 
 
 def tree_zeros_like[T](tree: T) -> T:
@@ -274,6 +288,11 @@ def eigh(a: Array) -> tuple[Array, Array]:
     return values, vectors
 
 
+def diagonal(a: Array) -> Array:
+    """The diagonal of a matrix."""
+    return jnp.diagonal(a)
+
+
 def cholesky(a: Array) -> Array:
     """``jnp.linalg.cholesky``: the lower-triangular factor."""
     return jnp.linalg.cholesky(a)
@@ -284,6 +303,11 @@ def solve_triangular(lower: Array, b: Array, transposed: bool = False) -> Array:
     return jax.lax.linalg.triangular_solve(
         lower, b, left_side=True, lower=True, transpose_a=transposed
     )
+
+
+def log_factorial(n: Array) -> Array:
+    """``log n!`` for ``n ≥ 0``, given as floating-point numbers."""
+    return jax.scipy.special.gammaln(n + 1.0)
 
 
 def logsumexp(a: Array) -> Scalar:

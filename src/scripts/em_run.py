@@ -42,7 +42,7 @@ if __name__ == "__main__":
         lists = PathLists.single(cascade.levels, 2000, ROOM)
         for _ in range(3):
             lists = jax.jit(updated)(cascade, lists, data)
-        first = float(begun(cascade, lists, data).objective)
+        first = float(begun(cascade, lists, data).objective.value)
         laps = []
         for _ in range(2):  # the second run has everything compiled
             _climb.cache_info()
@@ -52,7 +52,7 @@ if __name__ == "__main__":
             laps.append(time.perf_counter() - start)
         print(
             f"K={sizes[0]}x{len(sizes)} d={dimension}: {int(run.steps)} steps, objective {first:.1f} -> "
-            f"{float(run.fit.objective):.1f}, last gain {float(run.gain):.4f}, "
+            f"{float(run.fit.objective.value):.1f}, last gain {float(run.gain):.4f}, "
             f"{int(run.products)} products; first run {laps[0]:.1f} s, again {laps[1]:.2f} s "
             f"({1e3 * laps[1] / int(run.steps):.1f} ms a step); "
             f"loops compiled so far {_climb.cache_info().currsize}"

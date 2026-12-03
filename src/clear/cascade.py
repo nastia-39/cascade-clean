@@ -25,6 +25,7 @@ from .geometry import Point
 from .jx import Scalar
 from .measure import AtomicMeasure
 from .observation import Observation
+from .prior import GaussianAtoms
 from .rule import Rule
 
 __all__ = ["Cascade"]
@@ -84,10 +85,20 @@ class Cascade[A, Y](eqx.Module):
         return self.with_levels(tuple(level.with_atoms(moved) for level, moved in pairs))
 
     @property
-    def prior_precision(self) -> float:
-        """``d``: the precision of the prior on every coordinate of an atom, ``N(0, 1/d)``
-        (§1)."""
-        return float(self.rule.dimension)
+    def prior(self) -> GaussianAtoms[A]:
+        """The prior of the atoms of every level: every coordinate ``N(0, 1/d)`` (§1)."""
+        return GaussianAtoms(float(self.rule.dimension))
+
+    @property
+    def log_prior(self) -> Scalar:
+        """The log density of the atoms of every level under the prior, up to a constant
+        that depends only on their numbers."""
+        return jnp.sum(jnp.stack([self.prior.log_density(level) for level in self.levels]))
+
+    @property
+    def log_prior_normaliser(self) -> Scalar:
+        """What ``log_prior`` leaves out (``Prior.log_normaliser``), over the levels."""
+        return jnp.sum(jnp.stack([self.prior.log_normaliser(level) for level in self.levels]))
 
     @property
     def depth(self) -> int:

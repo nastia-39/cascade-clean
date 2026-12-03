@@ -17,7 +17,7 @@ of each level, in turn, at theirs given the other levels, so the step does not l
     Σ_n log Σ_{κ listed} π_κ p(y_n | e_κ)  −  (λ / 2) Σ ‖Θ‖²
 
 over the lists it was taken on; bringing the lists up to date does not lower it either
-(``clear.lists``).  ``objective`` is that function.
+(``clear.lists``).  ``Objective`` is that function.
 
 **Room for groups.**  The position step sums over the groups of ``clear.sweep.PrefixGroups``,
 which have a fixed room.  A step whose lists have more groups than that is wrong: ``climbed``
@@ -43,6 +43,7 @@ from .sweep import PrefixGroups, affine_sweep
 
 __all__ = [
     "Fit",
+    "Objective",
     "Responsibilities",
     "Run",
     "Solve",
@@ -52,6 +53,7 @@ __all__ = [
     "e_step",
     "em",
     "fitted_capacities",
+    "gain",
     "level_weights",
     "m_step",
     "objective",
@@ -77,11 +79,32 @@ def e_step[A, Y](cascade: Cascade[A, Y], lists: PathLists, data: Y) -> Responsib
     return Responsibilities(jnp.exp(scores - total[:, None]), total)
 
 
-def objective[Y](cascade: Cascade[Array, Y], found: Responsibilities) -> Scalar:
-    """The listed log-likelihood with the log prior of the atoms, up to a constant: what an
-    EM step does not lower.  ``found`` is the E-step at ``cascade``."""
-    squares = sum(jnp.sum(atoms * atoms) for atoms in cascade.atoms)
-    return jnp.sum(found.log_likelihood) - 0.5 * cascade.prior_precision * squares
+class Objective(eqx.Module):
+    """What an EM step does not lower: the listed log-likelihood with the log prior of the
+    atoms, ``−F_t`` of ALGORITHM.md §2 on the lists, up to a constant.
+
+    The part of each datum is kept apart, so that two objectives on the same data are
+    compared datum by datum (``gain``) and not as two totals of order ``N d``."""
+
+    log_likelihood: Array
+    """``(N,)``: ``log Σ_κ π_κ p(y_n | e_κ)`` over each datum's list."""
+    log_prior: Scalar
+    """``−(λ/2) Σ ‖θ‖²`` over the atoms of every level (``Cascade.log_prior``)."""
+
+    @property
+    def value(self) -> Scalar:
+        return jnp.sum(self.log_likelihood) + self.log_prior
+
+
+def objective[A, Y](cascade: Cascade[A, Y], found: Responsibilities) -> Objective:
+    """The objective at ``cascade``, from the E-step ``found`` there."""
+    return Objective(found.log_likelihood, cascade.log_prior)
+
+
+def gain(after: Objective, before: Objective) -> Scalar:
+    """``after − before``, for two objectives on the same data."""
+    of_data = jnp.sum(after.log_likelihood - before.log_likelihood)
+    return of_data + (after.log_prior - before.log_prior)
 
 
 # ------------------------------------------------------------------------------- the M-step
@@ -142,7 +165,7 @@ class Fit(eqx.Module):
     """The E-step at this cascade on these lists."""
 
     @property
-    def objective(self) -> Scalar:
+    def objective(self) -> Objective:
         return objective(self.cascade, self.found)
 
 
@@ -233,7 +256,7 @@ def climbed(run: Run, data: Array, capacities: tuple[int, ...], solve: Solve, st
         taken = Run(
             new,
             present.steps + 1,
-            new.objective - present.fit.objective,
+            gain(new.objective, present.fit.objective),
             present.products + products,
             fits,
         )

@@ -106,7 +106,7 @@ def objective(cascade, data, lists, shares):
     """``Q``: the frozen objective of §3 step 3, up to a constant."""
     residuals = data[:, None, :] - entry_endpoints(cascade, lists)
     fit = -jnp.sum(shares * jnp.sum(residuals**2, -1)) / (2.0 * cascade.observation.variance)
-    return fit - 0.5 * cascade.prior_precision * jx.tree_vdot(cascade.atoms, cascade.atoms)
+    return fit - 0.5 * cascade.prior.precision * jx.tree_vdot(cascade.atoms, cascade.atoms)
 
 
 def direct_step(cascade, data, lists, shares, table, held, kind, factored):
@@ -145,7 +145,7 @@ def iterative_step(cascade, data, lists, shares, most):
             endpoints,
             weights,
             current.observation.information(),
-            current.prior_precision,
+            current.prior.precision,
             floor,
             most,
         )

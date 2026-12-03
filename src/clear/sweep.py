@@ -216,7 +216,7 @@ def affine_sweep[Y](
     if not isinstance(rule, Affine) or not isinstance(observation, Gaussian):
         raise TypeError("the sweep is that of the affine rule under Gaussian noise")
     depth, dimension = cascade.depth, rule.dimension
-    variance, precision, scales = observation.variance, cascade.prior_precision, cascade.scales
+    variance, precision, scales = observation.variance, cascade.prior.precision, cascade.scales
     shift = variance * precision
     slots = lists.slots.reshape(-1, depth)
     weights = shares.reshape(-1)
