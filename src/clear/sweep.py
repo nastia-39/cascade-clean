@@ -21,6 +21,10 @@ come from those of its children: a child ``g'`` through the atom ``k'`` of the n
 
 from the leaves up, once per sweep.  No matrix is ever made per list entry.
 
+Sums over the groups of an atom, and the atom's matrix applied to each of its groups, go
+through the blocks of ``PrefixGroups.members``, the groups of a block all of one atom:
+products of whole blocks, with no copy of an atom's matrix per group.
+
 **One level.**  For the atom ``k`` of a level, with ``ũ_g = (1, x)`` of the input state of the
 node's parent, the step solves ``G_k δ = ξ_k`` with
 
@@ -52,6 +56,7 @@ from jax import Array
 
 from . import jx
 from .cascade import Cascade
+from .jx import Scalar
 from .linear import conjugate_solved, solved_by_eigenvalues
 from .lists import PathLists
 from .observation import Gaussian
@@ -85,6 +90,16 @@ class PrefixGroups(eqx.Module):
     group lies in (zero on the first level, where there is nothing before)."""
     count: Array
     """``(L − 1,)``: the number of groups at every level."""
+    members: tuple[Array, ...]
+    """Per level but the last ``(blocks, block)``: the groups of the level in blocks, the
+    groups of a block all of one atom; where ``held`` is false the place holds none."""
+    held: tuple[Array, ...]
+    """Per level but the last ``(blocks, block)`` booleans: the place holds a group."""
+    owner: tuple[Array, ...]
+    """Per level but the last ``(blocks,)``: the slot of the atom of every block."""
+    place: tuple[Array, ...]
+    """Per level but the last ``(capacity,)``: the place of every group in ``members``, the
+    blocks one after another."""
     capacities: tuple[int, ...] = eqx.field(static=True)
     """The room for groups at every level but the last."""
 
@@ -106,6 +121,13 @@ class PrefixGroups(eqx.Module):
         ranked = cls.ranked(lists, room)
         return jnp.stack([count for _, count in ranked]) if ranked else jx.zeros((0,), int)
 
+    @staticmethod
+    def blocks(capacity: int, slots: int) -> tuple[int, int]:
+        """The number of blocks and the groups in one, for ``capacity`` groups among the
+        atoms of ``slots`` slots: every atom may leave one block partly empty."""
+        block = max(1, min(256, capacity // 16))
+        return -(-capacity // block) + slots, block
+
     @classmethod
     def of(cls, lists: PathLists, room: tuple[int, ...], capacities: tuple[int, ...]) -> Self:
         """For lists of paths through levels of ``room`` slots each, with ``capacities`` for
@@ -113,6 +135,7 @@ class PrefixGroups(eqx.Module):
         slots = lists.slots.reshape(-1, lists.slots.shape[-1])
         ranked = cls.ranked(lists, room)
         groups = tuple(group for group, _ in ranked)
+        counts = cls.counts(lists, room)
         nowhere = jx.zeros((slots.shape[0],), int)
 
         def of_groups(values: Array, level: int) -> Array:
@@ -124,7 +147,39 @@ class PrefixGroups(eqx.Module):
         before = tuple(
             of_groups(groups[level - 1] if level else nowhere, level) for level in levels
         )
-        return cls(groups, atoms, before, cls.counts(lists, room), capacities)
+
+        def in_blocks(level: int) -> tuple[Array, Array, Array, Array]:
+            """The groups of the level by atom, each atom's in blocks of its own."""
+            count, block = cls.blocks(capacities[level], room[level])
+            numbers = jx.arange(capacities[level])
+            real = numbers < counts[level]
+            atom = jnp.where(real, atoms[level], room[level])  # the groups there are not: last
+            order = jx.sorted_places(atom)
+            ordered = jnp.minimum(atom[order], room[level] - 1)
+            sizes = jx.segment_sum(real.astype(int), atoms[level], room[level])
+            needed = -(-sizes // block)  # the blocks of every atom
+            along = numbers - (jnp.cumsum(sizes) - sizes)[ordered]  # place among its atom's
+            row = (jnp.cumsum(needed) - needed)[ordered] + along // block
+            row = jnp.where(real[order], row, count)  # outside the blocks: dropped
+            column = along % block
+            members = jx.zeros((count, block), int).at[row, column].set(order, mode="drop")
+            held = jx.zeros((count, block), bool).at[row, column].set(True, mode="drop")
+            owner = jx.zeros((count,), int).at[row].set(ordered, mode="drop")
+            place = jx.zeros((capacities[level],), int).at[order].set(row * block + column)
+            return members, held, owner, jnp.minimum(place, count * block - 1)
+
+        rows = [in_blocks(level) for level in levels]
+        return cls(
+            groups,
+            atoms,
+            before,
+            counts,
+            tuple(row[0] for row in rows),
+            tuple(row[1] for row in rows),
+            tuple(row[2] for row in rows),
+            tuple(row[3] for row in rows),
+            capacities,
+        )
 
     @property
     def fit(self) -> Array:
@@ -148,8 +203,8 @@ def affine_sweep[Y](
     groups: PrefixGroups,
     shares: Array,
     data: Array,
-    tolerance: float,
-    most: int,
+    tolerance: float | Scalar,
+    most: int | Scalar,
 ) -> tuple[tuple[Array, ...], Array]:
     """The atoms of every level after one position step of each, in the order of the levels,
     with the responsibilities ``shares`` ``(N, S)`` of the data ``(N, d)`` for their listed
@@ -267,24 +322,34 @@ def affine_sweep[Y](
             changed = held + jnp.swapaxes(rows, 1, 2)
             return (*atoms, changed @ basis.T), after, products
 
-        atom, inputs = groups.atom[level], inputs_of(level, after)
+        inputs = inputs_of(level, after)
+        members, owner, place = groups.members[level], groups.owner[level], groups.place[level]
         own = states[groups.before[level]]  # f at every node of the level (capacity, m)
+        rows = own[members] * groups.held[level][:, :, None]  # the same in blocks (c, w, m)
         curvature, pull = below[level]
         # the earlier levels have moved the nodes' states since U was made
         drift = moved_by(level, cascade.levels[level].atoms, inputs) - present[level + 1]
         pulled = pull - jx.einsum("gij,gj->gi", curvature, drift)
-        fit = scale * jx.segment_sum(pulled[:, :, None] * own[:, None, :], atom, count)
+
+        def summed(vectors: Array) -> Array:
+            """``Σ_{g ∋ k} v_g f_gᵀ`` ``(slots, d, m)`` for ``v`` ``(capacity, d)``."""
+            blocks = jx.einsum("cwd,cwm->cdm", vectors[members], rows)
+            return jx.segment_sum(blocks, owner, count)
+
+        def images(matrices: Array) -> Array:
+            """``V_{k(g)} f_g`` ``(capacity, d)`` for ``V`` ``(slots, d, m)``."""
+            blocks = jx.einsum("cdm,cwm->cwd", matrices[owner], rows)
+            return blocks.reshape(-1, blocks.shape[-1])[place]
 
         def applied(change: Array) -> Array:
             """``t G V``: a pass over the nodes of the level."""
-            images = jx.einsum("gdm,gm->gd", change[atom], own)
-            weighed = jx.einsum("gde,ge->gd", curvature, images)
-            back = jx.segment_sum(weighed[:, :, None] * own[:, None, :], atom, count)
-            return scale**2 * back + shift * change
+            weighed = jx.einsum("gde,ge->gd", curvature, images(change))
+            return scale**2 * summed(weighed) + shift * change
 
+        fit = scale * summed(pulled)
         change, taken, _ = conjugate_solved(applied, fit - shift * held, tolerance, most)
         changed = held + change
-        following = inputs + scale * jx.einsum("gdm,gm->gd", changed[atom], own)
+        following = inputs + scale * images(changed)
         return (*atoms, changed @ basis.T), following, (*products, taken)
 
     start: tuple[tuple[Array, ...], Array, tuple[Array, ...]] = ((), nothing, ())

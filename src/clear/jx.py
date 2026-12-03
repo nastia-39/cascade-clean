@@ -30,6 +30,7 @@ __all__ = [
     "asarray",
     "categorical_logits",
     "cholesky",
+    "compiled",
     "eigh",
     "einsum",
     "epsilon",
@@ -60,6 +61,7 @@ __all__ = [
     "tree_leaves",
     "tree_scale",
     "tree_vdot",
+    "tree_where",
     "tree_zeros_like",
     "unique_rows",
     "value_and_grad",
@@ -145,6 +147,17 @@ def tree_scale[T](c: float | Array, tree: T) -> T:
 def tree_vdot(a: object, b: object) -> Scalar:
     """The sum of the leaf-wise inner products of two pytrees of the same structure."""
     return sum(tree_leaves(jax.tree.map(jnp.vdot, a, b)), start=jnp.zeros(()))
+
+
+def tree_where[T](flag: Array | bool, a: T, b: T) -> T:
+    """Leaf-wise: ``a`` where ``flag`` holds (one boolean), else ``b``."""
+    return jax.tree.map(lambda x, y: jnp.where(flag, x, y), a, b)
+
+
+def compiled[F: Callable[..., object]](function: F) -> F:
+    """``jax.jit``: ``function`` compiled, once for every structure and shape of its
+    arguments."""
+    return jax.jit(function)  # pyright: ignore[reportReturnType]
 
 
 def ravel[P](tree: P) -> tuple[Array, Callable[[Array], P]]:

@@ -13,12 +13,18 @@ from clean import lists as old_lists  # noqa: E402
 
 from clear import jx  # noqa: E402
 from clear.em import (  # noqa: E402
+    Run,
+    Solve,
+    Stop,
+    begun,
+    climbed,
     e_step,
-    em_step,
+    em,
     fitted_capacities,
     level_weights,
     m_step,
     objective,
+    stepped,
 )
 from clear.lists import PathLists, updated  # noqa: E402
 from clear.sweep import PrefixGroups  # noqa: E402
@@ -26,6 +32,7 @@ from scenes import VARIANCE, affine_pair  # noqa: E402
 
 SIZES = pytest.mark.parametrize("sizes", [(3, 2), (2, 3, 2), (3, 3, 3), (1, 1), (3,)])
 ROOM = 4
+TIGHT = Solve(1e-13, 2000)
 
 
 def listed(sizes, count=30):
@@ -95,26 +102,54 @@ def test_the_m_step_is_the_step_of_the_code_as_it_was(sizes):
 @SIZES
 def test_steps_do_not_lower_the_objective(sizes):
     cascade, data, lists = listed(sizes)
-    step = jax.jit(em_step, static_argnums=(3, 4, 5))
-    capacities = fitted_capacities(cascade, lists)
-    values = []
+    fit, values = begun(cascade, lists, data), []
     for _ in range(6):
-        taken = step(cascade, lists, data, capacities, 1e-13, 2000)
-        if not bool(taken.fits):
-            capacities = fitted_capacities(cascade, lists)
-            taken = step(cascade, lists, data, capacities, 1e-13, 2000)
-        assert bool(taken.fits)
-        values.append(float(objective(cascade, taken.found)))
-        after = e_step(taken.cascade, lists, data)  # on the lists the step was taken on
-        assert float(objective(taken.cascade, after)) >= values[-1] - 1e-9
-        cascade, lists = taken.cascade, taken.lists
-    assert all(later >= earlier - 1e-9 for earlier, later in zip(values, values[1:], strict=False))
-    assert values[-1] > values[0] + 1e-3
+        new, fits, _ = stepped(fit, data, fitted_capacities(fit.cascade, fit.lists), TIGHT)
+        assert bool(fits)
+        before = e_step(new.cascade, fit.lists, data)  # on the lists the step was taken on
+        assert float(objective(new.cascade, before)) >= float(fit.objective) - 1e-9
+        assert float(new.objective) >= float(objective(new.cascade, before)) - 1e-9
+        values.append(float(new.objective - fit.objective))
+        fit = new
+    assert sum(values) > 1e-3
 
 
-def test_too_little_room_for_the_groups_is_reported():
+def test_a_step_with_too_little_room_for_the_groups_is_not_taken():
     cascade, data, lists = listed((3, 3, 3))
-    assert not bool(em_step(cascade, lists, data, (1, 1), 1e-13, 2000).fits)
-    capacities = fitted_capacities(cascade, lists)
-    assert all(size & (size - 1) == 0 for size in capacities)
-    assert bool(em_step(cascade, lists, data, capacities, 1e-13, 2000).fits)
+    start = Run.at(begun(cascade, lists, data))
+    run = climbed(start, data, (1, 1), TIGHT, Stop())
+    assert not bool(run.fits) and int(run.steps) == 0
+    for ours, theirs in zip(run.fit.cascade.atoms, cascade.atoms, strict=True):
+        assert jnp.array_equal(ours, theirs)
+
+
+@SIZES
+def test_the_loop_takes_the_steps_one_by_one_would(sizes):
+    cascade, data, lists = listed(sizes)
+    capacities = (64,) * (cascade.depth - 1)
+    run = climbed(Run.at(begun(cascade, lists, data)), data, capacities, TIGHT, Stop(most=3))
+    fit = begun(cascade, lists, data)
+    for _ in range(3):
+        fit, _, _ = stepped(fit, data, capacities, TIGHT)
+    assert int(run.steps) == 3 and bool(run.fits)
+    assert jnp.array_equal(run.fit.lists.slots, fit.lists.slots)
+    for ours, theirs in zip(run.fit.cascade.atoms, fit.cascade.atoms, strict=True):
+        assert jnp.allclose(ours, theirs, rtol=1e-9, atol=1e-11)
+
+
+@SIZES
+def test_em_stops_when_a_step_gains_too_little(sizes):
+    cascade, data, lists = listed(sizes)
+    stop = Stop(gain=1e-4, most=2000)
+    run = em(cascade, lists, data, TIGHT, stop)
+    assert bool(run.fits) and 0 < int(run.steps) < 2000
+    assert -1e-9 <= float(run.gain) <= 1e-4
+    assert float(run.fit.objective) > float(begun(cascade, lists, data).objective)
+    further, _, _ = stepped(run.fit, data, fitted_capacities(run.fit.cascade, run.fit.lists), TIGHT)
+    assert abs(float(further.objective - run.fit.objective)) <= 1e-4
+
+
+def test_em_stops_at_the_most_steps():
+    cascade, data, lists = listed((3, 3, 3))
+    run = em(cascade, lists, data, TIGHT, Stop(gain=0.0, most=4))
+    assert int(run.steps) == 4

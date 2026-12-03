@@ -90,6 +90,15 @@ def test_groups_hold_the_entries_that_share_their_atoms(sizes):
         if level:
             before = np.asarray(groups.group[level - 1])
             assert np.array_equal(np.asarray(groups.before[level])[group], before)
+        members, held = np.asarray(groups.members[level]), np.asarray(groups.held[level])
+        count = int(groups.count[level])
+        assert sorted(members[held].tolist()) == list(range(count))  # every group, once
+        atom, owner = np.asarray(groups.atom[level]), np.asarray(groups.owner[level])
+        assert np.array_equal(
+            atom[members][held], np.broadcast_to(owner[:, None], held.shape)[held]
+        )
+        place = np.asarray(groups.place[level])[:count]
+        assert np.array_equal(members.reshape(-1)[place], np.arange(count))
 
 
 @SIZES

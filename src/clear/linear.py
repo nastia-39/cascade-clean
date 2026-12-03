@@ -41,7 +41,7 @@ def solved_by_factor(matrix: Array, shift: float | Scalar, right: Array) -> Arra
 
 
 def conjugate_solved(
-    applied: Callable[[Array], Array], right: Array, tolerance: float | Scalar, most: int
+    applied: Callable[[Array], Array], right: Array, tolerance: float | Scalar, most: int | Scalar
 ) -> tuple[Array, Array, Array]:
     """``G⁻¹ b`` by conjugate gradients, for a symmetric positive definite ``G`` given only as
     the map ``v ↦ G v`` on arrays of the shape of ``b``: ``G`` is never formed.  The iteration
