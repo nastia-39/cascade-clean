@@ -23,6 +23,7 @@ per coordinate: it is what the closed forms are tested against and is not to be 
 
 from __future__ import annotations
 
+import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
 
@@ -31,10 +32,11 @@ from .cascade import Cascade
 from .endpoints import Endpoints, JointEndpoints, LevelEndpoints, TranslationEndpoints
 from .geometry import Cotangent, Point, Tangent
 from .jx import Scalar
-from .metric import Metric, solved_sharp
+from .metric import Metric, conjugate_sharp, solved_sharp
 from .observation import Gaussian
 
 __all__ = [
+    "ConjugateFisher",
     "Fisher",
     "FisherRao",
     "SolvedFisher",
@@ -119,6 +121,20 @@ class SolvedFisher[P](Fisher[P]):
 
     def sharp(self, x: Point[P], xi: Cotangent[P]) -> Tangent[P]:
         return solved_sharp(self, x, xi)
+
+
+class ConjugateFisher[P](Fisher[P]):
+    """``Fisher`` with ``sharp`` by conjugate gradients on ``flat`` (``metric.conjugate_sharp``),
+    for any rule and any observation: the matrix of the metric is never formed, only applied,
+    at the cost of one ``push`` and one ``pull`` of the endpoints per product."""
+
+    tolerance: float = eqx.field(static=True)
+    """The iteration stops when the residual is below this fraction of the covector."""
+    most: int = eqx.field(static=True)
+    """Or after this many products."""
+
+    def sharp(self, x: Point[P], xi: Cotangent[P]) -> Tangent[P]:
+        return conjugate_sharp(self, x, xi, self.tolerance, self.most)[0]
 
 
 class TranslationFisher(Fisher[tuple[Array, ...]]):

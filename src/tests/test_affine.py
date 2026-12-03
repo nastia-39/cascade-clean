@@ -23,7 +23,7 @@ from clear.affine import (  # noqa: E402
 from clear.endpoints import LevelEndpoints  # noqa: E402
 from clear.geometry import Cotangent, Point, Tangent  # noqa: E402
 from clear.information import frozen_differential  # noqa: E402
-from clear.metric import moved, solved_sharp  # noqa: E402
+from clear.metric import conjugate_sharp, moved, solved_sharp  # noqa: E402
 from clear.paths import PathTable  # noqa: E402
 from scenes import VARIANCE, affine_pair, translation_pair  # noqa: E402
 
@@ -163,6 +163,29 @@ def test_steps_in_working_coordinates_are_the_affine_position_update(sizes, fact
     for level in range(cascade.depth):
         assert jnp.allclose(result.atoms[level], updated.theta[level], rtol=1e-9, atol=1e-11)
     assert not jnp.allclose(result.atoms[-1], cascade.atoms[-1], atol=1e-4)  # it moved
+
+
+@SIZES
+def test_conjugate_gradients_reach_the_direct_solve_without_the_matrix(sizes):
+    state, cascade, _ = affine_pair(sizes)
+    table = PathTable.through(cascade.levels)
+    _, masses, _ = frozen(cascade, table.slots)
+    geometry = AffineGeometry.along(cascade, table)
+    for level in range(cascade.depth):
+        coordinates = WorkingCoordinates.of_level(geometry, level)
+        metric = affine_information(cascade, table, level, masses, geometry, coordinates)
+        x = Point(coordinates.of(cascade.levels[level].atoms))
+        xi = Cotangent(random_like(x.value, seed=5))
+        direct = metric.sharp(x, xi)
+        solved, products, residual = conjugate_sharp(metric, x, xi, 1e-12, 500)
+        assert int(products) < 500 and float(residual) <= 1e-12
+        assert jnp.allclose(solved.value, direct.value, rtol=1e-8, atol=1e-10)
+        early, taken, left = conjugate_sharp(metric, x, xi, 1e-12, 1)
+        assert int(taken) == 1 and float(left) > 1e-12
+        # an early stop is still uphill of the quadratic the whole step maximizes
+        gain = float(jnp.sum(xi.value * early.value)) - 0.5 * float(metric.norm2(x, early))
+        whole = 0.5 * float(jnp.sum(xi.value * direct.value))
+        assert 0.0 < gain <= whole * (1 + 1e-12)
 
 
 def test_the_closed_form_is_refused_to_another_rule():

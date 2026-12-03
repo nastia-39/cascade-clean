@@ -50,8 +50,10 @@ __all__ = [
     "segment_sum",
     "singular",
     "solve_triangular",
+    "sorted_places",
     "split_key",
     "top",
+    "tiny",
     "tree_add",
     "tree_index",
     "tree_leaves",
@@ -62,6 +64,7 @@ __all__ = [
     "value_and_grad",
     "vjp",
     "vmap",
+    "while_loop",
     "zeros",
 ]
 
@@ -94,6 +97,11 @@ def vjp[P, R](f: Callable[[P], R], x: P) -> tuple[R, Callable[[R], P]]:
     """Reverse mode: ``(f(x), ξ ↦ df(x)ᵀ ξ)`` for a covector ``ξ`` shaped like ``f(x)``."""
     value, pullback = jax.vjp(f, x)
     return value, lambda xi: pullback(xi)[0]
+
+
+def while_loop[C](proceed: Callable[[C], Array | bool], step: Callable[[C], C], init: C) -> C:
+    """``jax.lax.while_loop``: ``step`` applied to the carry for as long as ``proceed`` holds."""
+    return jax.lax.while_loop(proceed, step, init)
 
 
 def scan[C, X, Y](f: Callable[[C, X], tuple[C, Y]], init: C, xs: X) -> tuple[C, Y]:
@@ -185,6 +193,16 @@ def singular(a: Array) -> tuple[Array, Array]:
 def epsilon(dtype: DTypeLike) -> float:
     """The spacing of the floating-point numbers of ``dtype`` at one."""
     return float(jnp.finfo(dtype).eps)
+
+
+def tiny(dtype: DTypeLike) -> float:
+    """The smallest positive normal number of ``dtype``."""
+    return float(jnp.finfo(dtype).tiny)
+
+
+def sorted_places(keys: Array) -> Array:
+    """The places of the entries of ``keys`` ``(n,)`` in rising order."""
+    return jnp.argsort(keys)
 
 
 def einsum(subscripts: str, *operands: Array) -> Array:

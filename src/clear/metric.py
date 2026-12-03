@@ -29,11 +29,13 @@ from jax import Array
 from . import jx
 from .geometry import Cotangent, Point, Tangent
 from .jx import Scalar
+from .linear import conjugate_solved
 
 __all__ = [
     "Flat",
     "Metric",
     "Scaled",
+    "conjugate_sharp",
     "differential",
     "directional",
     "moved",
@@ -119,6 +121,26 @@ def solved_sharp[P](metric: Metric[P], x: Point[P], xi: Cotangent[P]) -> Tangent
 
     matrix = jx.vmap(column)(jx.eye(coordinates.shape[0], coordinates.dtype))
     return Tangent(tangent(jx.lstsq(matrix, coordinates)))
+
+
+def conjugate_sharp[P](
+    metric: Metric[P], x: Point[P], xi: Cotangent[P], tolerance: float, most: int
+) -> tuple[Tangent[P], Array, Array]:
+    """``ξ^#`` by conjugate gradients on ``flat``: the system ``G b = ξ`` is solved without
+    ``G`` ever being formed, from products ``G v`` alone.  The iteration starts at zero and
+    stops when the residual ``|ξ − G b|`` is below ``tolerance · |ξ|``, or after ``most``
+    products.  Returns the tangent, the products taken, and the residual it stopped at as a
+    fraction of ``|ξ|``.
+
+    Every iterate lowers ``½ bᵀ G b − ξᵀ b``, so a step along an early stop is still a step
+    uphill of the function whose differential ``ξ`` is, by less than the whole step."""
+    target, tangent = jx.ravel(xi.value)
+
+    def applied(vector: Array) -> Array:
+        return jx.ravel(metric.flat(x, Tangent(tangent(vector))).value)[0]
+
+    solution, products, residual = conjugate_solved(applied, target, tolerance, most)
+    return Tangent(tangent(solution)), products, residual
 
 
 # ------------------------------------------------------------------------- simple metrics
