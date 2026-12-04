@@ -11,7 +11,15 @@ from jax import Array
 from . import jx
 from .measure import AtomicMeasure
 
-__all__ = ["free_slot", "has_room", "split", "with_atom", "without_atom"]
+__all__ = [
+    "free_slot",
+    "has_room",
+    "lightest",
+    "merged",
+    "split",
+    "with_atom",
+    "without_atom",
+]
 
 
 def has_room[A](level: AtomicMeasure[A]) -> Array:
@@ -22,6 +30,11 @@ def has_room[A](level: AtomicMeasure[A]) -> Array:
 def free_slot[A](level: AtomicMeasure[A]) -> Array:
     """The first slot that holds no atom (the first slot, if all do: see ``has_room``)."""
     return jnp.argmin(level.support)
+
+
+def lightest[A](level: AtomicMeasure[A]) -> Array:
+    """The slot of the atom of least weight."""
+    return jnp.argmin(jnp.where(level.support, level.weights, jnp.inf))
 
 
 def with_atom[A](
@@ -56,3 +69,16 @@ def split[A](
     atom, half = level.atom(source), 0.5 * level.weights[source]
     there = with_atom(level, slot, jx.tree_add(atom, jx.tree_scale(-1.0, change)), half)
     return with_atom(there, source, jx.tree_add(atom, change), half)
+
+
+def merged[A](level: AtomicMeasure[A], kept: int | Array, gone: int | Array) -> AtomicMeasure[A]:
+    """§5: the atoms of ``kept`` and ``gone`` made one, in ``kept``: at their mean by weight
+    (halfway, if neither has any), with the sum of their weights.  The level keeps its
+    weight and its mean."""
+    first, second = level.weights[kept], level.weights[gone]
+    total = first + second
+    share = jnp.where(total > 0, first / jnp.where(total > 0, total, 1.0), 0.5)
+    mean = jx.tree_add(
+        jx.tree_scale(share, level.atom(kept)), jx.tree_scale(1.0 - share, level.atom(gone))
+    )
+    return with_atom(without_atom(level, gone), kept, mean, total)

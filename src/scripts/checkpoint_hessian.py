@@ -1,7 +1,7 @@
 """A stored state of an earlier run (``runs/*/checkpoint*.npz``), taken through EM of the new
 code (``clear.em.em``: the lists updated after every step) until it stops, and its Hessian
 looked at: is it positive definite in float32, in float64, and what are its smallest
-eigenvalues.
+eigenvalues.  An atom that EM leaves without weight is then taken out (``moves.mending``).
 
 The data are drawn as the run drew them (``clean.scene.draw``).  The fit is in float32; the
 Hessian of the same state is then formed again in float64.
@@ -26,12 +26,12 @@ from clean.scene import draw  # noqa: E402
 from evidence_precision import cast  # noqa: E402
 
 from clear.cascade import Cascade  # noqa: E402
-from clear.em import Solve, Stop, e_step, em, fitted_capacities  # noqa: E402
+from clear.em import Solve, Stop, begun, e_step, em, fitted_capacities  # noqa: E402
 from clear.evidence import affine_laplace  # noqa: E402
 from clear.hessian import affine_hessian  # noqa: E402
 from clear.lists import PathLists, updated  # noqa: E402
 from clear.measure import AtomicMeasure  # noqa: E402
-from clear.moves import separations  # noqa: E402
+from clear.moves import Criteria, mending, separations  # noqa: E402
 from clear.observation import Gaussian  # noqa: E402
 from clear.rule import Affine  # noqa: E402
 from clear.sweep import PrefixGroups  # noqa: E402
@@ -99,8 +99,11 @@ def looked_at(name, cascade, lists, data):
     scale = 1.0 / jnp.sqrt(jnp.abs(diagonal))
     plain = np.asarray(jnp.linalg.eigvalsh(matrix))
     scaled = np.asarray(jnp.linalg.eigvalsh(matrix * scale[:, None] * scale[None, :]))
-    least = [float(jnp.min(level.weights)) * count for level in cascade.levels]
-    print(f"\n-- {name}: K = {[level.slots for level in cascade.levels]}, t = {variance:.4g}")
+    least = [
+        float(jnp.min(jnp.where(level.support, level.weights, jnp.inf))) * count
+        for level in cascade.levels
+    ]
+    print(f"\n-- {name}: K = {[int(level.size) for level in cascade.levels]}, t = {variance:.4g}")
     print(
         f"   -log likelihood {-float(jnp.sum(double.objective.log_likelihood)):.2f};"
         f" coordinates {len(kept)}; groups {capacities}"
@@ -150,6 +153,15 @@ def main():
         took = time.perf_counter() - began
         name = f"after EM to a gain of {gain:g} ({int(run.steps)} steps, {took:.0f} s)"
         looked_at(name, cascade, lists, data)
+        sys.stdout.flush()
+    for _ in range(20):
+        proposal = mending(begun(cascade, lists, data), data, Criteria())
+        if proposal is None:
+            break
+        run = em(proposal.cascade, proposal.lists, data, Solve(), Stop(gain=1e-3, most=args.most))
+        cascade, lists = run.fit.cascade, run.fit.lists
+        name = f"an atom of level {proposal.level + 1} that lost its weight taken out, then EM"
+        looked_at(f"{name} ({int(run.steps)} steps)", cascade, lists, data)
         sys.stdout.flush()
 
 

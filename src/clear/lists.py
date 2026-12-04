@@ -61,6 +61,7 @@ __all__ = [
     "listed_log_weights",
     "listed_log_likelihood",
     "log_weights",
+    "log_weights_apart_from",
     "onward_maps",
     "proposed",
     "resampled",
@@ -141,6 +142,19 @@ def log_weights[A, Y](cascade: Cascade[A, Y], lists: PathLists) -> Array:
         level.log_weights[lists.slots[..., index]] for index, level in enumerate(cascade.levels)
     ]
     return jnp.where(lists.listed, jnp.sum(jnp.stack(terms), axis=0), -jnp.inf)
+
+
+def log_weights_apart_from[A, Y](cascade: Cascade[A, Y], lists: PathLists, level: int) -> Array:
+    """``(N, S)``: ``log π_κ`` of every entry less the term of ``level``, which is left open;
+    zero where the entry is not listed.  The entry's own atom of ``level`` is not looked at:
+    it may be one that is no longer there."""
+    terms = [
+        other.log_weights[lists.slots[..., index]]
+        for index, other in enumerate(cascade.levels)
+        if index != level
+    ]
+    total = sum(terms, jx.zeros(lists.listed.shape, cascade.levels[level].weights.dtype))
+    return jnp.where(lists.listed, total, 0.0)
 
 
 def listed_log_weights[A, Y](cascade: Cascade[A, Y], lists: PathLists, data: Y) -> Array:
@@ -246,9 +260,7 @@ def candidate_log_weights[Y](
         return jx.vmap(jx.vmap(of_endpoint))(candidates)
 
     measure = cascade.levels[level]
-    own = measure.log_weights[lists.slots[..., level]]
-    others = jnp.where(lists.listed, log_weights(cascade, lists) - own, 0.0)
-    weights = others[:, :, None] + measure.log_weights[None, None, :]
+    weights = log_weights_apart_from(cascade, lists, level)[:, :, None] + measure.log_weights
     scores = weights + jx.vmap(seen)(data, endpoints)
     return jnp.where(distinct_apart_from(lists, level)[:, :, None], scores, -jnp.inf)
 
