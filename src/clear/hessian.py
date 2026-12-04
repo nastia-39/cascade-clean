@@ -31,13 +31,16 @@ state after level ``k`` by ``s_i C δΘ ũ``, with ``ũ = (1, x)`` of the input 
 ``i`` and ``C = T_k ⋯ T_{i+1}`` (``Lineage``).  Then, summed over the nodes of level ``k``:
 
     atoms of levels i ≤ k          s_i s_k (ũ_i ũ_kᵀ) ⊗ (Cᵀ Y_g)
-    and, for i < k                 −(s_i s_k / t) ũ_i ⊗ c_g ⊗ (T_{k−1} ⋯ T_{i+1}): the input state
-                                   of level k moves with the atom of level i
+    and, for i < k                 −(s_i s_k / t) ũ_i ⊗ c_g ⊗ (T_{k−1} ⋯ T_{i+1}):
+                                   the input state of level k moves with the atom of level i
     an atom and a weight           −(s_i / t) (Cᵀ c_g) ũ_iᵀ / w
     weights of two levels          −n_g / (w w′)
 
-each placed at the atoms the node goes through.  The prior adds ``λ`` on the diagonal of the
-atoms.  The weights enter as if free of one another and are then tied (``tied``).
+each placed at the atoms the node goes through.  The matrices ``A`` of the first level act
+on the origin and the data do not see them: there ``H`` is ``λ I`` exactly, and the closed
+form leaves those coordinates out of the matrix (``seen_atoms``, ``unseen``).  The prior
+adds ``λ`` on the diagonal of the atoms.  The weights enter as if free of one another and
+are then tied (``tied``).
 """
 
 from __future__ import annotations
@@ -62,6 +65,7 @@ __all__ = [
     "Below",
     "Displacement",
     "Lineage",
+    "Nodes",
     "Tree",
     "affine_hessian",
     "differentiated",
@@ -69,9 +73,13 @@ __all__ = [
     "fitting_batch",
     "free_weights",
     "in_use",
+    "in_use_of",
     "last_atom",
+    "seen_atoms",
     "tied",
     "unchanged",
+    "unchanged_of",
+    "unseen",
 ]
 
 
@@ -88,24 +96,33 @@ class Displacement[A](eqx.Module):
 
 def unchanged[A, Y](cascade: Cascade[A, Y]) -> Displacement[A]:
     """No change."""
-    return Displacement(
-        jx.tree_zeros_like(cascade.atoms),
-        tuple(jx.tree_zeros_like(level.weights) for level in cascade.levels),
-    )
+    return unchanged_of(cascade, cascade.atoms)
 
 
 def in_use[A, Y](cascade: Cascade[A, Y]) -> Displacement[A]:
     """Booleans in place of the numbers: the coordinates that change the cascade."""
+    return in_use_of(cascade, cascade.atoms)
 
-    def of_atoms(level: AtomicMeasure[A]) -> A:
+
+def unchanged_of[A, B, Y](cascade: Cascade[A, Y], atoms: tuple[B, ...]) -> Displacement[B]:
+    """No change, for atoms held as ``atoms``: some of their coordinates, say."""
+    weights = tuple(jx.tree_zeros_like(level.weights) for level in cascade.levels)
+    return Displacement(jx.tree_zeros_like(atoms), weights)
+
+
+def in_use_of[A, B, Y](cascade: Cascade[A, Y], atoms: tuple[B, ...]) -> Displacement[B]:
+    """``in_use`` for atoms held as ``atoms``, every leaf with the slots on its first axis."""
+
+    def of_atoms(level: AtomicMeasure[A], held: B) -> B:
         def spread(leaf: Array) -> Array:
-            held = level.support.reshape((-1,) + (1,) * (leaf.ndim - 1))
-            return jnp.broadcast_to(held, leaf.shape)
+            support = level.support.reshape((-1,) + (1,) * (leaf.ndim - 1))
+            return jnp.broadcast_to(support, leaf.shape)
 
-        return jx.tree_map(spread, level.atoms)
+        return jx.tree_map(spread, held)
 
+    pairs = zip(cascade.levels, atoms, strict=True)
     return Displacement(
-        tuple(of_atoms(level) for level in cascade.levels),
+        tuple(of_atoms(level, held) for level, held in pairs),
         tuple(free_weights(level) for level in cascade.levels),
     )
 
@@ -258,12 +275,122 @@ class Lineage(eqx.Module):
     level ``i`` to the input state of level ``k``; the identity for ``i ≥ k − 1``."""
 
 
-def tied[A, Y](matrix: Array, cascade: Cascade[A, Y]) -> tuple[Array, Array]:
+class Nodes(eqx.Module):
+    """For the affine rule under Gaussian noise: the entries of lists of paths, the nodes of
+    their tree, and what lies below every node."""
+
+    tree: Tree
+    inputs: tuple[Array, ...]
+    """Per level ``(entries, m)``: ``ũ`` of the input state of every entry, in the coordinates
+    the data see (``seen_atoms``): all ``d + 1`` but on the first level, where it is ``1``."""
+    residuals: Array
+    """``(entries, d)``: ``ε = y − e`` of every entry."""
+    faces: tuple[Array, ...]
+    """Per level ``(nodes, m)``: ``ũ`` at every node."""
+    turns: tuple[Array, ...]
+    """Per level ``(nodes, d, d)``: ``T = I + s A`` of the atom of every node."""
+    below: tuple[Below, ...]
+    """Per level: what lies below its nodes."""
+    groups: PrefixGroups
+    """The groups the tree was made from: the nodes of every level but the last."""
+    entering: Array
+    """``(nodes before the last level, m)``: ``ũ`` of the input state of the last level at
+    every node of the level before it (one node, if there is one level)."""
+
+    @classmethod
+    def of[Y](
+        cls,
+        cascade: Cascade[Array, Y],
+        lists: PathLists,
+        groups: PrefixGroups,
+        shares: Array,
+        data: Array,
+    ) -> Self:
+        """``shares`` ``(N, S)`` are the responsibilities of the data ``(N, d)`` for their
+        listed paths and ``groups`` those of the lists, within their capacities."""
+        observation, rule = cascade.observation, cascade.rule
+        if not isinstance(rule, Affine) or not isinstance(observation, Gaussian):
+            raise TypeError("the closed form is that of the affine rule under Gaussian noise")
+        depth, dimension = cascade.depth, rule.dimension
+        every = range(depth)
+        tree = Tree.of(lists, groups, tuple(level.slots for level in cascade.levels))
+        widths = [seen.shape[2] for seen in seen_atoms(cascade)]
+        states = jx.vmap(jx.vmap(cascade.states))(lists.slots)
+        inputs = tuple(
+            extended(states[level].value.reshape(-1, dimension))[:, : widths[level]]
+            for level in every
+        )
+        seen = jnp.repeat(data, lists.size, axis=0)
+        residuals = seen - states[depth].value.reshape(-1, dimension)
+        identity = jx.eye(dimension, data.dtype)
+        turns = tuple(
+            identity
+            + cascade.scales[level] * Affine.matrix(cascade.levels[level].atoms[tree.atom[level]])
+            for level in every
+        )
+
+        def above(lower: Below, level: int) -> Below:
+            return lower.above(turns[level + 1], tree.before[level + 1], tree.sizes[level])
+
+        leaves = Below.leaves(tree, shares.reshape(-1), residuals, observation.variance)
+        below = list(itertools.accumulate(range(depth - 2, -1, -1), above, initial=leaves))
+        last = depth - 1
+        before = groups.group[last - 1] if last else jx.zeros((residuals.shape[0],), int)
+        room = jx.zeros((groups.before_capacity(last), widths[last]), data.dtype)
+        return cls(
+            tree,
+            inputs,
+            residuals,
+            tuple(tree.held(level, inputs[level]) for level in every),
+            turns,
+            tuple(below[::-1]),
+            groups,
+            room.at[before].set(inputs[last]),
+        )
+
+    def own_curvature(self, level: int, slots: int) -> Array:
+        """``(slots, d m, d m)``: for every atom of ``level``, ``Σ_{g ∋ k} (ũ_g ũ_gᵀ) ⊗ Y_g``
+        over its nodes, on the coordinates ``(row, column)`` of an atom ``(d, m)``.
+
+        Summed as products of whole sets of nodes, with no array of the size of an atom's
+        matrix per node: on the last level the nodes of one node before it share their
+        ``ũ``; on the others the nodes go by the blocks of ``PrefixGroups.members``, the
+        nodes of a block all of one atom."""
+        curvature = self.below[level].curvature
+        dimension = curvature.shape[1]
+        if level == len(self.faces) - 1:
+            faces = self.entering
+            parents, width = faces.shape
+            squares = (faces[:, :, None] * faces[:, None, :]).reshape(parents, -1)
+            sums = (squares.T @ curvature.reshape(parents, -1)).reshape(
+                width, width, slots, dimension, dimension
+            )
+            ordered = sums.transpose(2, 3, 0, 4, 1)
+        else:
+            members, held = self.groups.members[level], self.groups.held[level]
+            faces = self.faces[level][members] * held[:, :, None]
+            blocks, block, width = faces.shape
+            squares = (faces[:, :, :, None] * faces[:, :, None, :]).reshape(blocks, block, -1)
+            products = jx.einsum(
+                "cbp,cbq->cpq", squares, curvature[members].reshape(blocks, block, -1)
+            )
+            sums = jx.segment_sum(products, self.groups.owner[level], slots)
+            ordered = sums.reshape(slots, width, width, dimension, dimension).transpose(
+                0, 3, 1, 4, 2
+            )
+        size = dimension * ordered.shape[2]
+        return ordered.reshape(slots, size, size)
+
+
+def tied[A, B, Y](
+    matrix: Array, cascade: Cascade[A, Y], atoms: tuple[B, ...]
+) -> tuple[Array, Array]:
     """``H`` in the coordinates of ``Displacement`` from ``matrix``, the Hessian with the
     weights free of one another: the free weights of a level each take from its last atom.
-    Also the coordinates in use; the others are made rows of the identity."""
-    used, _ = jx.ravel(in_use(cascade))
-    still = unchanged(cascade)
+    Also the coordinates in use; the others are made rows of the identity.  ``atoms``: the
+    coordinates of the atoms that ``matrix`` is in, as arrays of those shapes."""
+    used, _ = jx.ravel(in_use_of(cascade, atoms))
+    still = unchanged_of(cascade, atoms)
 
     def marks(level: int, flags: Array) -> Array:
         """A vector over the coordinates: one at the weights of ``level`` where ``flags``."""
@@ -285,6 +412,20 @@ def tied[A, Y](matrix: Array, cascade: Cascade[A, Y]) -> tuple[Array, Array]:
     return jnp.where(both, 0.5 * (final + final.T), jx.eye(used.shape[0], final.dtype)), used
 
 
+def seen_atoms[Y](cascade: Cascade[Array, Y]) -> tuple[Array, ...]:
+    """For the affine rule, the coordinates of the atoms that the data see: of the first
+    level the offsets ``b`` alone, ``(slots, d, 1)``, since ``x_0`` is the origin and its
+    matrices ``A`` act on nothing; of the others all, ``(slots, d, d + 1)``."""
+    return tuple(
+        atoms[:, :, :1] if level == 0 else atoms for level, atoms in enumerate(cascade.atoms)
+    )
+
+
+def unseen[Y](cascade: Cascade[Array, Y]) -> Array:
+    """The number of coordinates of atoms of the support that ``seen_atoms`` leaves out."""
+    return cascade.levels[0].size * cascade.rule.dimension**2
+
+
 def affine_hessian[Y](
     cascade: Cascade[Array, Y],
     lists: PathLists,
@@ -292,8 +433,10 @@ def affine_hessian[Y](
     shares: Array,
     data: Array,
 ) -> tuple[Array, Array]:
-    """``H`` ``(n, n)`` for the affine rule under Gaussian noise, in closed form, and the
-    coordinates in use: what ``differentiated`` gives.  ``shares`` ``(N, S)`` are the
+    """``H`` for the affine rule under Gaussian noise, in closed form, in the coordinates the
+    data see (``seen_atoms``), and those of them in use: what ``differentiated`` gives there.
+    In the coordinates left out, ``unseen`` of them, ``H`` is ``λ I`` and nothing else.
+    ``shares`` ``(N, S)`` are the
     responsibilities of the data ``(N, d)`` for their listed paths (``em.e_step``) and
     ``groups`` those of the lists, within their capacities."""
     observation, rule = cascade.observation, cascade.rule
@@ -302,31 +445,16 @@ def affine_hessian[Y](
     depth, dimension, variance = cascade.depth, rule.dimension, observation.variance
     scales, levels = cascade.scales, cascade.levels
     room = tuple(level.slots for level in levels)
-    width = dimension + 1
+    widths = [seen.shape[2] for seen in seen_atoms(cascade)]
     dtype = data.dtype
     identity = jx.eye(dimension, dtype)
-    tree = Tree.of(lists, groups, room)
     slots = lists.slots.reshape(-1, depth)
     held = shares.reshape(-1)
     datum = jnp.repeat(jx.arange(lists.count), lists.size)
 
-    # ---- every entry: the input state of every level, and the residual
-    states = jx.vmap(jx.vmap(cascade.states))(lists.slots)
-    inputs = [extended(states[level].value.reshape(-1, dimension)) for level in range(depth)]
-    residuals = jnp.repeat(data, lists.size, axis=0) - states[depth].value.reshape(-1, dimension)
-
-    # ---- every node: its input state, how its atom takes a state on, and what lies below it
-    faces = [tree.held(level, inputs[level]) for level in range(depth)]
-    turns = [
-        identity + scales[level] * Affine.matrix(levels[level].atoms[tree.atom[level]])
-        for level in range(depth)
-    ]
-
-    def above(lower: Below, level: int) -> Below:
-        return lower.above(turns[level + 1], tree.before[level + 1], tree.sizes[level])
-
-    leaves = Below.leaves(tree, held, residuals, variance)
-    below = list(itertools.accumulate(range(depth - 2, -1, -1), above, initial=leaves))[::-1]
+    nodes = Nodes.of(cascade, lists, groups, shares, data)
+    tree, inputs, residuals = nodes.tree, nodes.inputs, nodes.residuals
+    faces, turns, below = nodes.faces, nodes.turns, nodes.below
 
     def lineages(level: int) -> list[Lineage]:
         """Of the nodes of ``level``, at every level up to and including it."""
@@ -360,33 +488,36 @@ def affine_hessian[Y](
     ]
 
     # ---- the blocks
+    def own_block(level: int) -> Array:
+        """The atoms of ``level`` against themselves: one block per atom."""
+        own = scales[level] ** 2 * nodes.own_curvature(level, room[level])
+        size = own.shape[1]
+        own = own + cascade.prior.precision * jx.eye(size, dtype)
+        apart = jx.eye(room[level], dtype)
+        return jx.einsum("kab,kl->kalb", own, apart).reshape(room[level] * size, -1)
+
     def atoms_block(first: int, second: int) -> Array:
-        """The atoms of level ``first`` against those of ``second``, not before it."""
+        """The atoms of level ``first`` against those of the later level ``second``."""
         lineage = lineages(second)[first]
-        nodes = tree.sizes[second]
-        ours, theirs = moving(first, lineage.node), moving(second, jx.arange(nodes))
+        count = tree.sizes[second]
+        ours, theirs = moving(first, lineage.node), moving(second, jx.arange(count))
         scale = scales[first] * scales[second]
         carried = jx.einsum("gkj,gkl->gjl", chain(second, lineage, first), below[second].curvature)
-        pairs = (ours[:, :, :, None, None] * theirs[:, None, None, :, :]).reshape(nodes, -1)
-        main = (pairs.T @ carried.reshape(nodes, -1)).reshape(
-            room[first], width, room[second], width, dimension, dimension
+        pairs = (ours[:, :, :, None, None] * theirs[:, None, None, :, :]).reshape(count, -1)
+        main = (pairs.T @ carried.reshape(count, -1)).reshape(
+            room[first], widths[first], room[second], widths[second], dimension, dimension
         )
-        block = scale * main.transpose(0, 4, 1, 2, 5, 3)
-        if first < second:  # the input state of the later level moves with the earlier atom
-            padded = jnp.concatenate(
-                [jx.zeros((nodes, 1, dimension), dtype), lineage.between], axis=1
-            )
-            left = ours[:, :, :, None] * through(second, jx.arange(nodes))[:, None, None, :]
-            right = below[second].pull[:, :, None, None] * padded[:, None, :, :]
-            bilinear = (left.reshape(nodes, -1).T @ right.reshape(nodes, -1)).reshape(
-                room[first], width, room[second], dimension, width, dimension
-            )
-            block = block - (scale / variance) * bilinear.transpose(0, 5, 1, 2, 3, 4)
-        size = dimension * width
-        flat = block.reshape(room[first] * size, room[second] * size)
-        if first == second:
-            return flat + cascade.prior.precision * jx.eye(flat.shape[0], dtype)
-        return flat
+        # the input state of the later level moves with the earlier atom
+        padded = jnp.concatenate([jx.zeros((count, 1, dimension), dtype), lineage.between], axis=1)
+        left = ours[:, :, :, None] * through(second, jx.arange(count))[:, None, None, :]
+        right = below[second].pull[:, :, None, None] * padded[:, None, :, :]
+        bilinear = (left.reshape(count, -1).T @ right.reshape(count, -1)).reshape(
+            room[first], widths[first], room[second], dimension, widths[second], dimension
+        )
+        block = main.transpose(0, 4, 1, 2, 5, 3) - bilinear.transpose(0, 5, 1, 2, 3, 4) / variance
+        return scale * block.reshape(
+            room[first] * dimension * widths[first], room[second] * dimension * widths[second]
+        )
 
     def weights_block(first: int, second: int) -> Array:
         """The atoms of level ``first`` against the weights of ``second``."""
@@ -399,7 +530,7 @@ def affine_hessian[Y](
             pulled,
             through(second, lineage[second].node),
         )
-        flat = block.reshape(room[first] * dimension * width, room[second])
+        flat = block.reshape(room[first] * dimension * widths[first], room[second])
         return -(scales[first] / variance) * flat * inverse[second][None, :]
 
     def pairs_block(first: int, second: int) -> Array:
@@ -414,7 +545,9 @@ def affine_hessian[Y](
         return -counts * inverse[first][:, None] * inverse[second][None, :]
 
     def between_atoms(first: int, second: int) -> Array:
-        if first <= second:
+        if first == second:
+            return own_block(first)
+        if first < second:
             return atoms_block(first, second)
         return atoms_block(second, first).T
 
@@ -460,4 +593,4 @@ def affine_hessian[Y](
     gradients = jnp.concatenate(
         [of_atoms(level) for level in every] + [of_weights(level) for level in every], axis=1
     )
-    return tied(blocks + gradients.T @ gradients, cascade)
+    return tied(blocks + gradients.T @ gradients, cascade, seen_atoms(cascade))

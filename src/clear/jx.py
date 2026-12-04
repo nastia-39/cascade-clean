@@ -63,6 +63,7 @@ __all__ = [
     "tree_index",
     "tree_leaves",
     "tree_map",
+    "tree_put",
     "tree_scale",
     "tree_vdot",
     "tree_where",
@@ -141,6 +142,12 @@ def tree_index[T](batch: T, index: int | Array) -> T:
 def tree_map[T](f: Callable[[Array], Array], tree: T) -> T:
     """``f`` applied to every leaf."""
     return jax.tree.map(f, tree)
+
+
+def tree_put[T](batch: T, index: int | Array, element: T) -> T:
+    """A batched pytree with one element replaced: ``element`` at ``index`` on the leading
+    axis of every leaf."""
+    return jax.tree.map(lambda leaf, new: leaf.at[index].set(new), batch, element)
 
 
 def tree_zeros_like[T](tree: T) -> T:

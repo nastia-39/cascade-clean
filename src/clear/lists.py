@@ -57,6 +57,7 @@ __all__ = [
     "heaviest_distinct",
     "Kept",
     "candidate_log_weights",
+    "cut",
     "listed_log_weights",
     "listed_log_likelihood",
     "log_weights",
@@ -66,6 +67,7 @@ __all__ = [
     "substituted_endpoints",
     "substituted_endpoints_by_steps",
     "substituted_log_weights",
+    "twinned",
     "updated",
     "updated_affine",
     "updated_by_levels",
@@ -97,6 +99,25 @@ class PathLists(eqx.Module):
     def size(self) -> int:
         """``S``: the room of a list."""
         return self.slots.shape[1]
+
+
+def twinned(lists: PathLists, level: int, source: int | Array, slot: int | Array) -> PathLists:
+    """§9, "when an atom is split, every listed path through it becomes two": lists of twice
+    the room, each datum's own and then, for every listed path through the atom ``source`` of
+    ``level``, the same path through the atom of ``slot``.  The other new entries hold none."""
+    through = lists.listed & (lists.slots[:, :, level] == source)
+    marks = (jx.arange(lists.slots.shape[-1]) == level) & through[:, :, None]
+    twins = jnp.where(marks, slot, lists.slots)
+    return PathLists(
+        jnp.concatenate([lists.slots, twins], axis=1),
+        jnp.concatenate([lists.listed, through], axis=1),
+    )
+
+
+def cut[A, Y](cascade: Cascade[A, Y], lists: PathLists, data: Y, size: int) -> PathLists:
+    """Lists of room ``size``: of each datum's listed paths, its ``size`` heaviest."""
+    kept, _ = heaviest_distinct(cascade, lists, data, size)
+    return kept
 
 
 # ------------------------------------------------------------------------ what a list holds

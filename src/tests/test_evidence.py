@@ -22,6 +22,7 @@ from clear.hessian import (  # noqa: E402
     displaced,
     free_weights,
     unchanged,
+    unseen,
 )
 from clear.lists import listed_log_likelihood  # noqa: E402
 from clear.sweep import PrefixGroups  # noqa: E402
@@ -69,6 +70,15 @@ def test_the_hessian_is_that_of_all_the_data_at_once(sizes):
         assert jnp.array_equal(jnp.where(both, 0.0, ours), jnp.diag(1.0 * ~used))
 
 
+def seen_coordinates(cascade):
+    """Among the coordinates of ``Displacement``, those of ``seen_atoms``: booleans."""
+    still = unchanged(cascade)
+    first = jnp.zeros(still.atoms[0].shape, bool).at[:, :, 0].set(True)
+    atoms = (first, *(jnp.ones(atoms.shape, bool) for atoms in still.atoms[1:]))
+    weights = tuple(jnp.ones(weights.shape, bool) for weights in still.weights)
+    return jx.ravel(Displacement(atoms, weights))[0]
+
+
 def closed(cascade, lists, data, capacities=None):
     room = tuple(level.slots for level in cascade.levels)
     capacities = capacities or fitted_capacities(cascade, lists)
@@ -81,10 +91,16 @@ def closed(cascade, lists, data, capacities=None):
 def test_the_closed_form_is_the_hessian_differentiated(sizes):
     start, data, lists = listed(sizes, 20)
     for cascade, held in (stopped(sizes, 20)[:2], (start, lists)):  # stopped, and not
-        theirs, used = differentiated(cascade, held, data, 20)
+        whole, used = differentiated(cascade, held, data, 20)
         ours, ours_used = closed(cascade, held, data)
-        assert jnp.array_equal(used, ours_used)
-        assert jnp.allclose(ours, theirs, rtol=1e-8, atol=1e-8)
+        seen = seen_coordinates(cascade)
+        assert jnp.array_equal(used[seen], ours_used)
+        assert jnp.allclose(ours, whole[seen][:, seen], rtol=1e-8, atol=1e-8)
+        # the coordinates left out: the prior's curvature on those in use, and nothing else
+        apart = jnp.where(used & ~seen, float(DIMENSION), 1.0 * ~seen)
+        assert jnp.allclose(whole[~seen][:, ~seen], jnp.diag(apart[~seen]), atol=1e-9)
+        assert jnp.allclose(whole[~seen][:, seen], 0.0, atol=1e-9)
+        assert int(unseen(cascade)) == int(jnp.sum(used & ~seen))
 
 
 @SIZES

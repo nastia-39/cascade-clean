@@ -29,7 +29,7 @@ from jax import Array
 from . import jx
 from .cascade import Cascade
 from .em import Objective, Responsibilities, e_step, gain, objective
-from .hessian import affine_hessian, differentiated
+from .hessian import affine_hessian, differentiated, unseen
 from .jx import Scalar
 from .lists import PathLists
 from .sweep import PrefixGroups
@@ -78,17 +78,20 @@ def compared(new: Evidence, old: Evidence) -> Scalar:
 
 
 def evidence[A, Y](
-    cascade: Cascade[A, Y], found: Responsibilities, matrix: Array, used: Array
+    cascade: Cascade[A, Y], found: Responsibilities, matrix: Array, used: Array, flat: Array
 ) -> Evidence:
     """The evidence of the support of ``cascade`` from the E-step ``found`` there and the
-    Hessian ``matrix`` with its coordinates in use (``clear.hessian``)."""
-    value, exists = log_determinant(matrix)
+    Hessian ``matrix`` with its coordinates in use (``clear.hessian``).  ``flat``: the number
+    of coordinates in use that ``matrix`` leaves out, where ``H`` is the prior's ``λ I``."""
+    of_matrix, exists = log_determinant(matrix)
+    value = of_matrix + flat * math.log(cascade.prior.precision)
+    counted = jnp.sum(used) + flat
     positive = jnp.stack(
         [jnp.all(jnp.where(level.support, level.weights > 0, True)) for level in cascade.levels]
     )
     return Evidence(
         objective(cascade, found),
-        value - jnp.sum(used) * math.log(2.0 * math.pi),
+        value - counted * math.log(2.0 * math.pi),
         cascade.log_prior_normaliser,
         exists & jnp.all(positive),
     )
@@ -99,7 +102,8 @@ def laplace[A, Y](cascade: Cascade[A, Y], lists: PathLists, data: Y, batch: int)
     for any rule: the Hessian differentiated, ``batch`` data at a time
     (``hessian.differentiated``).  Slow; what ``affine_laplace`` is tested against."""
     found = e_step(cascade, lists, data)
-    return evidence(cascade, found, *differentiated(cascade, lists, data, batch))
+    matrix, used = differentiated(cascade, lists, data, batch)
+    return evidence(cascade, found, matrix, used, jx.zeros((), int))
 
 
 def affine_laplace(
@@ -113,4 +117,4 @@ def affine_laplace(
     groups = PrefixGroups.of(lists, room, capacities)
     found = e_step(cascade, lists, data)
     matrix, used = affine_hessian(cascade, lists, groups, found.shares, data)
-    return evidence(cascade, found, matrix, used), groups.fit
+    return evidence(cascade, found, matrix, used, unseen(cascade)), groups.fit
