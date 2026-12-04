@@ -8,9 +8,10 @@ evidence.
 
 **The lists of a proposal.**  A new atom is on no datum's list.  For a split, every listed
 path through the atom that is split is listed through its twin as well (``lists.twinned``), so
-the trial runs on lists of twice the room.  A state is judged on the lists it would keep:
-after the descent the lists are cut to each datum's heaviest paths, as many as a list holds
-(``lists.cut``), and the descent is taken up again there.
+the trial runs on lists of twice the room.  For an insertion every listed path is listed
+through the new atom as well (``lists.twinned_everywhere``).  A state is judged on the lists
+it would keep: after the descent the lists are cut to each datum's heaviest paths, as many as
+a list holds (``lists.cut``), and the descent is taken up again there.
 
 **Lost and merged** (§4.3 step 2) are thresholds the page leaves open (CLAUDE.md §3.5):
 ``Criteria``.  Here the separation of two atoms of a level is the mean squared distance of the
@@ -35,17 +36,18 @@ from .cascade import Cascade
 from .em import Fit, Solve, Stop, em, fitted_capacities
 from .evidence import Evidence, affine_laplace, compared
 from .hessian import seen_atoms
+from .insert import distance_form
 from .jx import Scalar
-from .lists import PathLists, cut, onward_maps, twinned
+from .lists import PathLists, cut, twinned, twinned_everywhere
 from .observation import Gaussian
-from .support import free_slot, split
-from .sweep import extended
+from .support import free_slot, split, with_atom
 
 __all__ = [
     "Criteria",
     "Proposal",
     "Trial",
     "evaluated",
+    "inserted",
     "separations",
     "split_proposed",
     "tried",
@@ -110,6 +112,17 @@ def split_proposed(fit: Fit, level: int, source: int | Array, change: Array) -> 
     return Proposal(cascade, twinned(fit.lists, level, source, slot), level, slot)
 
 
+def inserted(fit: Fit, level: int, atom: Array, mass: float | Array) -> Proposal:
+    """§4.2 step 4: ``atom`` (a ghost of ``insert.ghosts``) in the first free slot of
+    ``level`` with the share ``mass`` of the level's weight, the other atoms of the level
+    keeping their proportions; and every listed path listed through it as well."""
+    measure = fit.cascade.levels[level]
+    slot = free_slot(measure)
+    rest = measure.with_weights((1.0 - mass) * measure.weights)
+    cascade = fit.cascade.with_level(level, with_atom(rest, slot, atom, mass))
+    return Proposal(cascade, twinned_everywhere(fit.lists, level, slot), level, slot)
+
+
 # ------------------------------------------------------------------------- lost and merged
 def separations(
     cascade: Cascade[Array, Array], lists: PathLists, shares: Array, level: int
@@ -117,24 +130,13 @@ def separations(
     """``(slots, slots)``: for two atoms of ``level``, the mean over the data of
     ``Σ_κ r_κ |s D_κ (Θ − Θ′) ũ_κ|²``, the squared distance of the endpoints they give on the
     listed paths with the level left open; infinite off the support and on the diagonal."""
-    dimension, measure = cascade.rule.dimension, cascade.levels[level]
-    seen = seen_atoms(cascade)[level]
-    width = seen.shape[2]
-    onward, _ = onward_maps(cascade, lists.slots)
-    turn = onward[level].reshape(-1, dimension, dimension)
-    states = jx.vmap(jx.vmap(cascade.states))(lists.slots)
-    inputs = extended(states[level].value.reshape(-1, dimension))[:, :width]
-    held = shares.reshape(-1)
-    squares = held[:, None, None] * jx.einsum("eki,ekj->eij", turn, turn)
-    faces = inputs[:, :, None] * inputs[:, None, :]
-    form = (
-        faces.reshape(-1, width * width).T @ squares.reshape(-1, dimension * dimension)
-    ).reshape(width, width, dimension, dimension)
+    measure, seen = cascade.levels[level], seen_atoms(cascade)[level]
     gaps = seen[:, None] - seen[None, :]
-    apart = jx.einsum("abix,xyij,abjy->ab", gaps, form, gaps)
+    apart = jx.einsum(
+        "abix,xyij,abjy->ab", gaps, distance_form(cascade, lists, shares, level), gaps
+    )
     both = measure.support[:, None] & measure.support[None, :]
-    different = ~jx.eye(measure.slots, bool)
-    return jnp.where(both & different, cascade.scales[level] ** 2 * apart / lists.count, jnp.inf)
+    return jnp.where(both & ~jx.eye(measure.slots, bool), apart, jnp.inf)
 
 
 def lost(fit: Fit, criteria: Criteria) -> Array:

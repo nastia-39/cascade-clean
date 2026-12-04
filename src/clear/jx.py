@@ -54,6 +54,7 @@ __all__ = [
     "scan",
     "segment_sum",
     "singular",
+    "solve",
     "solve_triangular",
     "sorted_places",
     "split_key",
@@ -298,6 +299,11 @@ def eigh(a: Array) -> tuple[Array, Array]:
 def diagonal(a: Array) -> Array:
     """The diagonal of a matrix."""
     return jnp.diagonal(a)
+
+
+def solve(a: Array, b: Array) -> Array:
+    """``a⁻¹ b`` for a square matrix ``a`` ``(n, n)`` and a vector ``b`` ``(n,)``."""
+    return jnp.linalg.solve(a, b)
 
 
 def cholesky(a: Array) -> Array:

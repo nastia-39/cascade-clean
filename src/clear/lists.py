@@ -68,6 +68,7 @@ __all__ = [
     "substituted_endpoints_by_steps",
     "substituted_log_weights",
     "twinned",
+    "twinned_everywhere",
     "updated",
     "updated_affine",
     "updated_by_levels",
@@ -105,7 +106,20 @@ def twinned(lists: PathLists, level: int, source: int | Array, slot: int | Array
     """§9, "when an atom is split, every listed path through it becomes two": lists of twice
     the room, each datum's own and then, for every listed path through the atom ``source`` of
     ``level``, the same path through the atom of ``slot``.  The other new entries hold none."""
-    through = lists.listed & (lists.slots[:, :, level] == source)
+    return _with_twins(lists, level, lists.listed & (lists.slots[:, :, level] == source), slot)
+
+
+def twinned_everywhere(lists: PathLists, level: int, slot: int | Array) -> PathLists:
+    """Lists of twice the room for an atom that no path uses yet (an insertion, §4.2): each
+    datum's own and then every one of its listed paths through the atom of ``slot`` on
+    ``level``; paths that differ on ``level`` alone give the same twin, which is listed
+    once."""
+    return _with_twins(lists, level, distinct_apart_from(lists, level), slot)
+
+
+def _with_twins(lists: PathLists, level: int, through: Array, slot: int | Array) -> PathLists:
+    """The lists and then, for every entry of ``through`` ``(N, S)``, its path with the atom
+    of ``slot`` on ``level``; the other new entries hold none."""
     marks = (jx.arange(lists.slots.shape[-1]) == level) & through[:, :, None]
     twins = jnp.where(marks, slot, lists.slots)
     return PathLists(
