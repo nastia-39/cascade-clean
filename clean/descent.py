@@ -94,10 +94,17 @@ def positions(
         else:
             dd = jnp.einsum("pij,pik->pjk", dm, dm)
             # Σ_κ N_κ DᵀD ⊗ f fᵀ, summed over groups of rows that share a factor (model.shared)
-            if state.paths.suf[i] is not None:
-                kron = blocks_after(state.paths.suf[i], at, cap[i], n, f, dd)
+            paths = state.paths
+            if paths.side:  # fixed sizes: both groupings have arrays, and which is used is data
+                kron = jax.lax.cond(
+                    paths.side[i],
+                    lambda sf=paths.suf[i], at=at, i=i, f=f, dd=dd: blocks_after(sf, at, cap[i], n, f, dd),
+                    lambda pr=paths.pre[i], at=at, i=i, f=f, dd=dd: blocks(pr, at, cap[i], f, n[:, None, None] * dd),
+                )
+            elif paths.suf[i] is not None:
+                kron = blocks_after(paths.suf[i], at, cap[i], n, f, dd)
             else:
-                kron = blocks(state.paths.pre[i], at, cap[i], f, n[:, None, None] * dd)
+                kron = blocks(paths.pre[i], at, cap[i], f, n[:, None, None] * dd)
             kron = s * s * kron.reshape(cap[i], d * r, d * r)
             delta = solve_shifted(kron, t * d, rhs.reshape(cap[i], d * r, 1), fast).reshape(cap[i], d, r)
         new = jnp.where(state.on[i][:, None, None], (phi + delta) @ q.T, 0.0)

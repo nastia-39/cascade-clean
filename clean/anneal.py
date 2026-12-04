@@ -16,14 +16,15 @@ from jax import Array
 
 from . import lists, moves
 from .descent import descend
-from .evidence import laplace
+from .evidence import laplace, laplace_alive
 from .model import State, caps, counts, every_path, grow, initial, packed
 
 
 def affine() -> SimpleNamespace:
     """The functions of the affine rule (CLAUDE.md §1: ``φ(x; θ) = b + A x``) that the loop
     calls.  ``clean.shift.kit`` gives the same for the translation rule."""
-    return SimpleNamespace(lists=lists, moves=moves, descend=descend, laplace=laplace, packed=packed, grow=grow, initial=initial)
+    return SimpleNamespace(lists=lists, moves=moves, descend=descend, laplace=laplace, packed=packed, grow=grow, initial=initial,
+                           laplace_alive=laplace_alive)  # fmt: skip
 
 
 class Constants(NamedTuple):
@@ -70,6 +71,33 @@ class Constants(NamedTuple):
     atom is lost or merged by it (``Fit.renewed``).  Every change within one loop then lowers
     the same number, so the loop cannot return to a state it has left.  False: the lists are
     drawn anew each round and after each accepted move."""
+    fixed: bool = False
+    """Numerical only (the user's request of 2026-12-02): arrays whose sizes do not follow the
+    support, so that compiled code is not compiled again as atoms are created.  ``Fit``'s
+    ``cap`` atoms per level from the first state, the unused ones masked; the paths on lists
+    from the first state, in a table with room for every listed path (``lists.build``,
+    ``room``); the evidence built at the arrays' size and factored on the coordinates in use
+    (``evidence.laplace_alive``; the translation rule's evidence is on the arrays as they are
+    and needs no such step).  No value of the algorithm changes.  A level that fills its slots
+    still doubles them, and that is recorded."""
+    group_room: int = 4096
+    """``fixed``: room for the groups of rows that share their atoms from a level on
+    (``model.shared``); a level whose groups do not fit sums by the other grouping."""
+    piece_room: int = 1024
+    """``fixed``: the least number of pieces the evidence cuts the rows into (``model.pieces``)."""
+    fold: bool = False
+    """What divides structure among the levels (open, CLAUDE.md §3.1): a move that writes two
+    adjacent levels as one (``Fit.folds``; the user's decision of 2026-12-02, after a fit that
+    put one level's structure on two and had no move to undo it).  Translation rule only."""
+    at_once: bool = False
+    """§4.3 changed (the user's question of 2026-12-04): a split or an insertion is judged at
+    the proposed state, before any descent, by the formula of ``−log Z_t`` there, and the
+    descent follows only if it is accepted.  The proposed state is not a fixed point of the
+    descent, so the formula is not the Laplace value of §6 there, and the descent that follows
+    lowers ``F_t`` but can raise ``−log Z_t``: the loop at fixed ``t`` then has no number that
+    every change lowers.  Each such descent is recorded with the change it left (``after``),
+    and a loop in which ``Fit.tripwire`` of them end higher than before the move stops the fit
+    with an error (a tripwire against a loop that does not end, not part of the algorithm)."""
     every_split: bool = True
     """§4.4, within a level.  True: "the exact version", every split candidate of a level is
     descended and judged (the user's decision of 2026-11-30).  False: only the candidate of
@@ -123,6 +151,7 @@ class Fit:
         self.cands: tuple[int, float, list] | None = None
         self.descents = 0
         self.capped = 0
+        self.tripwire = 100  # ``Constants.at_once``
 
     # --- bookkeeping ---------------------------------------------------------------------
 
@@ -151,9 +180,20 @@ class Fit:
                 state = self.grown(state, lv, t)
         return state
 
+    def in_slots(self, state: State) -> State:
+        """``Constants.fixed``: the atoms of a state in arrays of at least ``cap`` slots per
+        level, without its paths."""
+        pad = [max(0, self.cap - c) for c in caps(state)]
+        theta = tuple(jnp.pad(th, ((0, p), (0, 0), (0, 0))) for th, p in zip(state.theta, pad, strict=True))
+        w = tuple(jnp.pad(v, (0, p)) for v, p in zip(state.w, pad, strict=True))
+        on = tuple(jnp.pad(o, (0, p)) for o, p in zip(state.on, pad, strict=True))
+        return State(theta, w, on, None)
+
     def grown(self, state: State, lv: int, t: float) -> State:
         """Twice the room on one level; the paths go on lists first if they would no longer
         all be enumerated (§9)."""
+        if self.c.fixed:
+            self.record(t=t, event="slots doubled", level=lv, K=counts(state), slots=2 * caps(state)[lv])
         if state.paths.idx is None and 2 * math.prod(caps(state)) > self.c.every:
             chains = self.k.lists.start(state, self.y, self.scales, self.T(t), self.draw(), self.c.paths, replace=self.c.replace, heaviest=self.c.keep)
             state = self.k.lists.with_chains(state, chains)
@@ -181,6 +221,46 @@ class Fit:
                 out.append(Proposal("promote" if up else "demote", lv, new, (), {"atoms": k[src]}))
         return out
 
+    def folds(self, state: State, t: float) -> list[Proposal]:
+        """``Constants.fold``.  Where two adjacent levels both hold several atoms: the same
+        endpoints with the first of them holding the pairs of their atoms that hold data, the
+        later levels moved up by one and the last left with one atom (``moves.folded``).  A
+        split is judged when its two halves are still close, and the evidence then reads the
+        structure as belonging to a finer level; once the atoms have moved apart it can read
+        the same endpoints otherwise, and no other move places them anew when both levels hold
+        several atoms (``transfers`` covers one atom).  Judged like every move, by ``−log Z_t``.
+
+        Not derived: a pair is kept if it holds at least ``lost`` data (the criterion of
+        §4.3.2), before the descent and after it.  A limit on the cost and not a criterion: the fold is proposed only if every
+        level has the slots for it as the arrays are, so that two levels that truly are a
+        product of many atoms are not written out as one level of their pairs for a trial."""
+        out: list[Proposal] = []
+        if not self.c.fold:
+            return out
+        k, room = counts(state), caps(state)
+        for lv in range(self.L - 1):
+            if k[lv] < 2 or k[lv + 1] < 2:
+                continue
+            mass = np.asarray(self.k.moves.pair_mass(state, self.y, self.scales, self.T(t), level=lv), np.float64)
+            keep = mass >= self.lost
+            need = [*k[:lv], int(keep.sum()), *k[lv + 2 :], 1]
+            if need[lv] < 1 or any(a > b for a, b in zip(need, room, strict=True)):
+                continue
+            new = self.k.moves.folded(state, np.asarray(self.scales), lv, mass, keep)
+            while new is not None:
+                # a pair can hold data only as long as its neighbours are where the product put
+                # them: one that loses its data in the descent is removed, as ``mend`` does
+                new, _ = self.descend(new, t)
+                on = np.asarray(new.on[lv])
+                w = np.where(on, np.asarray(new.w[lv]), np.inf)
+                j = int(np.argmin(w))
+                if on.sum() < 2 or not w[j] * self.n < self.lost:
+                    break
+                new = self.rehomed(self.k.moves.without(new, lv, j), lv, j, t)
+            if new is not None:
+                out.append(Proposal("fold", lv, new, (), {"pairs": need[lv], "atoms": counts(new)[lv]}))
+        return out
+
     def refreshed(self, state: State, t: float) -> State:
         """§9: the lists drawn anew, one level at a time, and cut back to their size."""
         if state.paths.idx is None:
@@ -206,7 +286,11 @@ class Fit:
         return out, int(steps)
 
     def evaluate(self, state: State, t: float) -> Eval:
-        nll, rest, valid = self.k.laplace(self.k.packed(state), self.y, self.scales, self.T(t))
+        if self.c.fixed and hasattr(self.k, "laplace_alive"):  # a rule whose evidence follows the support
+            held = self.k.packed(state, room=self.cap, least=self.c.piece_room)
+            nll, rest, valid = self.k.laplace_alive(held, self.y, self.scales, self.T(t))
+        else:
+            nll, rest, valid = self.k.laplace(self.k.packed(state), self.y, self.scales, self.T(t))
         return Eval(nll, float(rest), bool(valid))
 
     def difference(self, new: Eval, old: Eval) -> tuple[float, float]:
@@ -294,15 +378,17 @@ class Fit:
         if it is lower than before (§4.4, §5)."""
         won, won_delta = None, 0.0
         for p in proposals:
-            st, steps = self.descend(p.state, t)
+            at_once = self.c.at_once and p.kind in ("split", "insert")  # judged as proposed
+            st, steps = (p.state, 0) if at_once else self.descend(p.state, t)
             whole = all(bool(jnp.all(jnp.isfinite(a))) for a in (*st.theta, *st.w))  # a descent can fail in float32
             if self.c.keep and whole and st.paths.idx is not None and int(st.paths.chains.shape[1]) > self.c.paths:
                 # the state is judged on the lists it would keep (Constants.keep): its heaviest
                 # paths on the level of the move, as many as a list holds
                 st = self.k.lists.resample(st, self.y, self.scales, self.T(t), self.draw(), self.c.paths,
                                            levels=(p.level,), heaviest=True)  # fmt: skip
-                st, more = self.descend(st, t)
-                steps += more
+                if not at_once:
+                    st, more = self.descend(st, t)
+                    steps += more
             verdict = None
             # §4.3.2: the new atom lost its weight, or merged with another.  An atom of any
             # level that lost its weight in the trial counts too: the determinant is invalid
@@ -418,6 +504,7 @@ class Fit:
         if self.stable == (id(state), t):
             return state, False
         any_accepted = False
+        higher = 0  # ``Constants.at_once``: accepted creations that ended no lower
         if self.c.keep:  # the lists the state has are kept unless their update is no loss
             state, steps = self.descend(self.roomy(state, t), t)
             base = self.evaluate(state, t)
@@ -436,10 +523,23 @@ class Fit:
                 any_accepted = True
                 continue
             won = self.best(self.creations(state, t), base, t)
+            if won is not None and self.c.at_once:
+                # judged as proposed: the descent of §4.3.1 comes now, and what it leaves is
+                # recorded against the state before the move
+                st, steps = self.descend(won[0], t)
+                ev = self.evaluate(st, t)
+                d_nll, d_rest = self.difference(ev, base)
+                self.record(t=t, after="descent", K=counts(st), steps=steps, d_nll=round(d_nll, 2),
+                            d_rest=round(d_rest, 2), delta=round(d_nll + d_rest, 2), valid=ev.valid)  # fmt: skip
+                if not ev.valid or not d_nll + d_rest < 0:
+                    higher += 1
+                    if higher >= self.tripwire:
+                        raise RuntimeError(f"at t = {t}: {higher} accepted creations ended no lower after their descent")
+                won = (st, ev)
             if won is None:
                 won = self.best(self.removals(state, t), base, t)
             if won is None:
-                won = self.best(self.transfers(state, t), base, t)
+                won = self.best(self.transfers(state, t) + self.folds(state, t), base, t)
             if won is None:
                 break
             # the accepted state is already a fixed point of the descent (§4.3.1); on lists
@@ -464,7 +564,13 @@ class Fit:
         """§7.1."""
         cov = np.cov(np.asarray(self.y, dtype=np.float64).T)
         t = float(np.linalg.eigvalsh(np.atleast_2d(cov))[-1])
-        state = self.k.initial(self.L, self.d, self.cap, self.dtype)
+        if self.c.fixed:  # one atom per level in its slots, and the one path on every datum's list
+            chains = np.full((self.n, self.c.paths, self.L), -1, np.int64)
+            chains[:, 0, :] = 0
+            one = self.in_slots(self.k.initial(self.L, self.d, 1, self.dtype))
+            state = self.k.lists.with_chains(one, chains, room=self.c.group_room)
+        else:
+            state = self.k.initial(self.L, self.d, self.cap, self.dtype)
         while True:
             state, _ = self.descend(state, t)
             if not self.has_candidate(state, t):
@@ -503,6 +609,10 @@ class Fit:
         w = tuple(jnp.asarray(v, self.dtype) for v in weights)
         on = tuple(v > 0 for v in w)
         cap = tuple(int(v.shape[0]) for v in w)
+        if self.c.fixed:
+            return self.k.lists.fresh(self.in_slots(State(theta, w, on, None)), self.y, self.scales, self.T(t), self.draw(),
+                                      self.c.paths, self.c.tol, replace=self.c.replace, heaviest=self.c.keep,
+                                      room=self.c.group_room)  # fmt: skip
         if math.prod(cap) <= self.c.every:
             return State(theta, w, on, every_path(cap))
         return self.k.lists.fresh(State(theta, w, on, None), self.y, self.scales, self.T(t), self.draw(), self.c.paths, self.c.tol,

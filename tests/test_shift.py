@@ -291,3 +291,99 @@ def test_heaviest_lists_only_gain():
     # room for every path: the lists are every path
     every = lists.resample(held, *args, jax.random.key(1), 8, alternatives=shift._conditional, heaviest=True)
     assert np.asarray(shift.moments(every, *args).nll) == pytest.approx(exact, rel=1e-12)
+
+
+def test_a_shift_fit_in_fixed_sizes_is_the_same_fit():
+    """``Constants.fixed`` with the translation rule: the fit ends where it does without it, and
+    no array of a recorded state changes its size."""
+    sigma2 = 1e-3
+    bs, ws, scales, y = scene(2, 3, (2, 3), 300, seed=4, t=sigma2)
+    ends, shapes = [], set()
+    for fixed in (False, True):
+        seen = []
+        fit = Fit(y, scales, sigma2, Constants(every=4, paths=8, keep=True, fixed=fixed), cap=8 if fixed else 2, kit=shift.kit(),
+                  sink=lambda row, st, seen=seen: seen.append(st) if st is not None and "nll" in row else None)  # fmt: skip
+        ends.append(fit.run())
+        if fixed:
+            shapes = {tuple(np.shape(leaf) for leaf in jax.tree_util.tree_leaves(st)) for st in seen}
+            assert len(seen) > 10
+    assert len(shapes) == 1
+    assert counts(ends[0]) == counts(ends[1])
+    a, b = (float(jnp.sum(shift.moments(e, jnp.asarray(y), jnp.asarray(scales), jnp.asarray(sigma2)).nll)) for e in ends)
+    assert abs(a - b) < 0.5
+
+
+@pytest.mark.parametrize("on_lists", [False, True])
+def test_fold_keeps_endpoints(on_lists):
+    """``shift.folded`` with every pair kept and the weights of the pairs: the same law of
+    endpoints, hence the same likelihood of every datum, with two levels written as one."""
+    bs, ws, scales, y = scene(3, 3, (2, 3, 2), 12, seed=6)
+    state = shift.from_atoms(bs, ws, 8)
+    if on_lists:
+        state = listed(state, y.shape[0])
+    args = (jnp.asarray(y), jnp.asarray(scales), jnp.asarray(0.01))
+    mass = np.asarray(shift._pair_mass(state, *args, level=0))
+    assert mass.shape == (8, 8) and abs(mass.sum() - y.shape[0]) < 1e-9
+    product = np.zeros((8, 8))
+    product[:2, :3] = np.outer(ws[0], ws[1])
+    new = shift.folded(state, scales, 0, product, product > 0)
+    assert counts(new) == [6, 2, 1]
+    np.testing.assert_allclose(shift.moments(new, *args).nll, shift.moments(state, *args).nll, rtol=0, atol=1e-10)
+    # a pair that is not kept takes its paths with it; a datum left with none: no fold
+    fewer = product > 0
+    fewer[1, 2] = False
+    assert counts(shift.folded(state, scales, 0, product, fewer)) == [5, 2, 1]
+    if on_lists:
+        only = lists.with_chains(state, np.tile(np.array([[[1, 2, 0]]]), (y.shape[0], 1, 1)))
+        assert shift.folded(only, scales, 0, product, fewer) is None
+
+
+@pytest.mark.parametrize("on_lists", [False, True])
+def test_a_level_written_on_two_is_folded(on_lists):
+    """``Constants.fold``: four atoms of the first level written as pairs of two atoms and three
+    of the next, with the true second level pushed onto the third.  The fold is proposed, the
+    evidence takes it, and the fit holds each level where it belongs."""
+    m, n, sigma2 = 12, 400, 1e-3
+    rng = np.random.default_rng(7)
+    scales = np.array([1.0, 0.6, 0.36])
+    a, b = rng.normal(size=(4, m)) / math.sqrt(m), rng.normal(size=(4, m)) / math.sqrt(m)
+    y = np.stack([a[rng.integers(4)] + scales[1] * b[rng.integers(4)] for _ in range(n)]) + math.sqrt(sigma2) * rng.normal(size=(n, m))
+    # a_0, a_1, a_2 = c_0 + 0.6 e_m and a_3 = c_1 + 0.6 e_0; the second true level one level down
+    c = np.stack([a[0], a[3]])
+    e = np.stack([np.zeros(m), (a[1] - a[0]) / scales[1], (a[2] - a[0]) / scales[1]])
+    placed = [c, e, b * scales[1] / scales[2]]
+    consts = Constants(every=4 if on_lists else 4096, paths=8, keep=on_lists, fold=True)
+    fit = Fit(y, scales, sigma2, consts, cap=8, kit=shift.kit())
+    start = shift.from_atoms(placed, [np.array([0.75, 0.25]), np.ones(3) / 3, np.ones(4) / 4], 8)
+    theta, w = [np.asarray(th) for th in start.theta], [np.asarray(v) for v in start.w]
+    state, _ = fit.descend(fit.stored(theta, w, sigma2), sigma2)
+    base = fit.evaluate(state, sigma2)
+    assert counts(state) == [2, 3, 4] and base.valid
+    proposals = fit.folds(state, sigma2)
+    assert [(p.kind, p.level, p.note["atoms"]) for p in proposals] == [("fold", 0, 4)]  # 12 pairs of the later levels: no room, no fold
+    won = fit.best(proposals, base, sigma2)
+    assert won is not None and counts(won[0]) == [4, 4, 1] and won[1].valid
+    d_nll, d_rest = fit.difference(won[1], base)
+    # the same endpoints with a weight per pair instead of a product of two: no worse a likelihood
+    assert d_nll + d_rest < 0 and d_nll < 1e-6
+    assert fit.folds(won[0], sigma2) == []
+    assert Fit(y, scales, sigma2, consts._replace(fold=False), cap=8, kit=shift.kit()).folds(state, sigma2) == []
+
+
+def test_births_judged_as_proposed():
+    """``Constants.at_once``: no split or insertion is descended before it is judged; an
+    accepted one is descended next, and what that descent left is recorded."""
+    sigma2 = 1e-3
+    bs, ws, scales, y = scene(2, 3, (2, 3), 300, seed=4, t=sigma2)
+    rows = []
+    fit = Fit(y, scales, sigma2, Constants(every=4, paths=8, keep=True, fixed=True, at_once=True), cap=8, kit=shift.kit(),
+              sink=lambda row, st: rows.append(row))  # fmt: skip
+    end = fit.run()
+    births = [r for r in rows if r.get("try") in ("split", "insert")]
+    assert births and all(r["steps"] == 0 for r in births)
+    taken = [i for i, r in enumerate(rows) if r.get("try") in ("split", "insert") and r["verdict"] == "lower"]
+    after = [i for i, r in enumerate(rows) if r.get("after") == "descent"]
+    assert len(after) <= len(taken) and all(any(rows[j].get("try") for j in range(max(0, i - 40), i)) for i in after)
+    assert all(bool(jnp.all(jnp.isfinite(w))) for w in end.w)
+    print("K", counts(end), "births tried", len(births), "taken at proposal", len(after),
+          "ended higher", sum(1 for i in after if not rows[i]["delta"] < 0))

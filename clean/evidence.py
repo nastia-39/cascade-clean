@@ -187,3 +187,47 @@ def laplace(state: State, y: Array, scales: Array, t: Array) -> tuple[Array, Arr
         - sum(gammaln(k[i]) + gammaln(k[i] + 1.0) for i in range(L))
     )
     return nll, rest, valid
+
+
+_reduced = jax.jit(reduced)
+
+
+@jax.jit
+def _factor(h: Array) -> tuple[Array, Array]:
+    """``log det`` of a symmetric positive definite matrix by its Cholesky factor, scaled by
+    its diagonal as in ``laplace``, and whether it exists."""
+    diag = jnp.diagonal(h)
+    scale = 1.0 / jnp.sqrt(jnp.where(diag > 0, diag, 1.0))
+    chol = jnp.linalg.cholesky(h * scale[:, None] * scale[None, :])
+    logdet = 2.0 * jnp.sum(jnp.log(jnp.diagonal(chol))) + jnp.sum(jnp.log(jnp.where(diag > 0, diag, 1.0)))
+    return logdet, jnp.all(diag > 0) & jnp.isfinite(logdet)
+
+
+def laplace_alive(state: State, y: Array, scales: Array, t: Array, step: int = 1024) -> tuple[Array, float, bool]:
+    """``laplace`` for arrays of fixed sizes (``Constants.fixed``): the same value.  The
+    Hessian is built in compiled code at the size of the arrays, whatever the support; the
+    coordinates in use are then taken out of it and only they are factored.  A coordinate not
+    in use is a row of the identity (``reduced``) and does not enter the determinant, so the
+    number taken is rounded up to a multiple of ``step`` with such coordinates: the factor is
+    then compiled for few sizes."""
+    cap = caps(state)
+    L = len(cap)
+    d = state.theta[0].shape[1]
+    rk = ranks(L, d)
+    nll, h, active = _reduced(state, y, scales, t)
+    active = np.asarray(active)
+    used, spare = np.flatnonzero(active), np.flatnonzero(~active)
+    take = np.concatenate([used, spare[: (-len(used)) % step]])
+    idx = jnp.asarray(take.astype(np.int32))
+    logdet, valid = _factor(jnp.take(jnp.take(h, idx, axis=0), idx, axis=1))
+    k = [int(np.asarray(o).sum()) for o in state.on]
+    n_theta = sum(k[i] * d * rk[i] for i in range(L))
+    n_free = n_theta + sum(k[i] - 1 for i in range(L))
+    rest = (
+        float(penalty(state))
+        + 0.5 * float(logdet)
+        - 0.5 * n_free * math.log(2.0 * math.pi)
+        - 0.5 * n_theta * math.log(d / (2.0 * math.pi))
+        - sum(math.lgamma(k[i]) + math.lgamma(k[i] + 1.0) for i in range(L))
+    )
+    return nll, rest, bool(valid)

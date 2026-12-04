@@ -38,10 +38,11 @@ def _once(codes: np.ndarray, pad: int) -> np.ndarray:
     return out
 
 
-def build(chains: np.ndarray, cap: tuple[int, ...], least: int = 1024) -> Paths:
+def build(chains: np.ndarray, cap: tuple[int, ...], least: int = 1024, room: int = 0) -> Paths:
     """The table and lists of §9 from each datum's chains ``(N, W, L)`` (a chain with a
     negative entry is not in use).  Sizes are rounded up to powers of two so that compiled
-    code is reused."""
+    code is reused.  ``room > 0`` (``Paths.room``): the sizes do not follow the table; it has
+    room for ``N W`` rows, as many as the chains can hold, and its groups as ``shared`` says."""
     chains = np.asarray(chains)
     n, s, L = chains.shape
     base = np.concatenate([[1], np.cumprod(np.asarray(cap, np.int64))[:-1]])
@@ -49,7 +50,7 @@ def build(chains: np.ndarray, cap: tuple[int, ...], least: int = 1024) -> Paths:
     codes = np.where(valid, (np.where(valid[..., None], chains, 0).astype(np.int64) * base).sum(-1), -1)
     table = np.unique(codes[valid])
     u = len(table)
-    rows = _pow2(u + 1, least)
+    rows = _pow2(n * s + 1, least) if room else _pow2(u + 1, least)
     lab = np.zeros((rows, L), np.int32)
     lab[:u] = (table[:, None] // base[None, :]) % np.asarray(cap, np.int64)[None, :]
     use = np.arange(rows) < u
@@ -62,19 +63,25 @@ def build(chains: np.ndarray, cap: tuple[int, ...], least: int = 1024) -> Paths:
         opened = table - lab[:u, lv].astype(np.int64) * base[lv]
         ocodes, first, inv = np.unique(opened, return_index=True, return_inverse=True)
         o = len(ocodes)
-        rp = np.full(_pow2(o + 1, least), u, np.int32)
+        rp = np.full(rows if room else _pow2(o + 1, least), u, np.int32)
         rp[:o] = first
         wh = np.full(rows, o, np.int32)
         wh[:u] = inv
         reps.append(jnp.asarray(rp))
         where.append(jnp.asarray(wh))
         ridx.append(jnp.asarray(_once(wh[idx], o)))
-    return Paths(jnp.asarray(lab), jnp.asarray(use), jnp.asarray(idx.astype(np.int32)), tuple(reps), tuple(where),
-                 tuple(ridx), jnp.asarray(chains.astype(np.int32)), jnp.asarray(crow), *shared(lab, u, cap, least))  # fmt: skip
+    groups = shared(lab, u, cap, least, room)
+    paths = Paths(jnp.asarray(lab), jnp.asarray(use), jnp.asarray(idx.astype(np.int32)), tuple(reps), tuple(where),
+                  tuple(ridx), jnp.asarray(chains.astype(np.int32)), jnp.asarray(crow), groups[0], groups[1])  # fmt: skip
+    return paths._replace(side=groups[2], room=jnp.asarray(room, jnp.int32)) if room else paths
 
 
-def with_chains(state: State, chains: np.ndarray) -> State:
-    return state._replace(paths=build(chains, tuple(int(w.shape[0]) for w in state.w)))
+def with_chains(state: State, chains: np.ndarray, room: int | None = None) -> State:
+    """The state on the lists of these chains.  ``room``: as in ``build``; if not given, that of
+    the lists the state has (a table built from one of fixed sizes has fixed sizes)."""
+    if room is None:
+        room = int(state.paths.room) if state.paths is not None and state.paths.room is not None else 0
+    return state._replace(paths=build(chains, tuple(int(w.shape[0]) for w in state.w), room=room))
 
 
 @functools.partial(jax.jit, static_argnames=("level",))
@@ -204,16 +211,16 @@ def start(state: State, y: Array, scales: Array, t: Array, key: Array, size: int
 
 
 def fresh(state: State, y: Array, scales: Array, t: Array, key: Array, size: int, tol: float, most: int = 20,
-          respond=None, alternatives=None, replace: bool = False, heaviest: bool = False) -> State:  # fmt: skip
+          respond=None, alternatives=None, replace: bool = False, heaviest: bool = False, room: int = 0) -> State:  # fmt: skip
     """Lists for a state that has none and too many paths to enumerate (a fit taken up again
     from its stored atoms; ``state.paths`` is not read).  Each datum starts from one path, and
     the lists are redrawn one level at a time (``resample``) until a sweep raises
     ``Σ_n log p_t(y_n)`` over the lists by no more than ``tol``.  ``respond``, ``alternatives``:
-    the rule's functions, as in ``start`` and ``resample``."""
+    the rule's functions, as in ``start`` and ``resample``.  ``room``: as in ``build``."""
     n, L = int(y.shape[0]), len(state.w)
     chains = np.full((n, size, L), -1, np.int64)
     chains[:, 0, :] = [int(np.flatnonzero(np.asarray(o))[0]) for o in state.on]
-    state = with_chains(state, chains)
+    state = with_chains(state, chains, room=room)
     last = np.inf
     for _ in range(most):
         key, sub = jax.random.split(key)

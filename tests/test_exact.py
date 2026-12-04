@@ -344,3 +344,65 @@ def test_an_atom_of_one_datum_is_not_lost_by_rounding():
     assert fit.mend(held(1.0 - 0.5 * n * eps), 0.05) is None
     assert fit.broken(held(1.0 - 1e-6), 0.05)  # less than one datum
     assert fit.broken(held(0.5), 0.05)
+
+
+def test_fixed_sizes_change_no_value():
+    """``Constants.fixed``: a table of fixed sizes (``lists.build``, ``room``) gives the sums of
+    the table that follows the support, by either grouping of the rows; and the evidence
+    factored on the coordinates in use (``laplace_alive``) is the evidence."""
+    from clean import lists
+    from clean.evidence import laplace_alive
+    from clean.model import packed
+
+    ks, d, t = (2, 3, 2), 3, 0.05
+    thetas, weights, scales, y = scene(3, d, ks, 60, 11, t=t)
+    args = (jnp.asarray(y), jnp.asarray(scales), jnp.asarray(t))
+    state = from_atoms([jnp.asarray(th) for th in thetas], [jnp.asarray(w) for w in weights], 8)
+    state = descend(state, *args, jnp.asarray(1e-10), jnp.asarray(5000))[0]
+    chains = lists.every(state, y.shape[0])
+    plain = lists.with_chains(state, chains)
+    for room in (4096, 2):  # room for the groups by the atoms after a level, and none
+        fixed = lists.with_chains(state, chains, room=room)
+        assert int(fixed.paths.lab.shape[0]) == 1024 and len(fixed.paths.side) == 3  # room for 60 × 12 rows
+        assert [bool(s) for s in fixed.paths.side] == ([False, True, True] if room == 4096 else [False, False, False])
+        assert all(int(g[1].shape[0]) == n for g, n in zip(fixed.paths.pre, (16, 128, 1024)))
+        # a table built from it has the same sizes, whatever it holds
+        fewer = lists.with_chains(fixed, chains[:, :5])
+        assert int(fewer.paths.room) == room
+        assert [a[1].shape for a in fewer.paths.pre + fewer.paths.suf] == [a[1].shape for a in fixed.paths.pre + fixed.paths.suf]
+        # one step of the descent from a state that is not a fixed point: the same step
+        moved = [th + 0.05 * np.random.default_rng(i).normal(size=th.shape) * np.asarray(o)[:, None, None] for i, (th, o) in enumerate(zip(state.theta, state.on))]
+        a = descend(plain._replace(theta=tuple(jnp.asarray(m) for m in moved)), *args, jnp.asarray(-jnp.inf), jnp.asarray(3))
+        b = descend(fixed._replace(theta=tuple(jnp.asarray(m) for m in moved)), *args, jnp.asarray(-jnp.inf), jnp.asarray(3))
+        for u, v in zip(a[0].theta + a[0].w, b[0].theta + b[0].w):
+            np.testing.assert_allclose(u, v, rtol=1e-9, atol=1e-11)
+        # the evidence: arrays cut to the support against arrays of fixed sizes, factored on the support
+        want = laplace(packed(plain), *args)
+        got = laplace_alive(packed(fixed, room=8, least=64), *args, step=16)
+        np.testing.assert_allclose(got[0], want[0], rtol=1e-10, atol=1e-10)
+        assert bool(want[2]) and got[2]
+        np.testing.assert_allclose(got[1], float(want[1]), rtol=1e-9)
+        assert laplace_alive(packed(fixed, room=8, least=64), *args, step=1)[1] == pytest.approx(got[1], rel=1e-10)
+
+
+def test_a_fit_in_fixed_sizes_is_the_same_fit():
+    """``Constants.fixed``: the fit ends where it does without it, and no array of a recorded
+    state changes its size."""
+    from clean.anneal import Constants, Fit
+    from clean.model import counts
+    from clean.scene import nll
+
+    sigma2 = 1e-3
+    _, _, scales, y = scene(2, 3, (2, 2), 300, 7, t=sigma2)
+    shapes, ends = set(), []
+    for fixed in (False, True):
+        seen = []
+        fit = Fit(y, scales, sigma2, Constants(every=4, paths=8, keep=True, fixed=fixed), cap=8 if fixed else 2,
+                  sink=lambda row, st, seen=seen: seen.append(st) if st is not None and "nll" in row else None)  # fmt: skip
+        ends.append(fit.run())
+        if fixed:
+            shapes = {tuple(np.shape(leaf) for leaf in jax.tree_util.tree_leaves(st)) for st in seen}
+            assert len(seen) > 10
+    assert len(shapes) == 1
+    assert counts(ends[0]) == counts(ends[1])
+    assert abs(nll(ends[0], y, scales, sigma2).sum() - nll(ends[1], y, scales, sigma2).sum()) < 0.5

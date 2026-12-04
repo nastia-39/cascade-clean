@@ -273,3 +273,73 @@ last digit, and made most trials end "lost".  The test is now `N w < 1 − N · 
 that rounding.  The definition is unchanged: an atom whose datum gives it less than that, by a
 real share of the datum on other paths, is lost as before.  Whether an atom of one datum should
 be allowed at all is CLAUDE.md §3.5 and is not touched.
+
+## Arrays of fixed sizes, an option added 2026-12-02 (numerical only; the user's request)
+
+`Constants.fixed` (`run.py --fixed-slots N`).  Without it the sizes of the arrays follow the
+support and the table of paths, and every new combination of sizes is compiled again: about a
+quarter of run ee5b37a4 went there.  With it no value of the algorithm changes, and the sizes
+depend only on `N`, the list width `S`, `d`, `L` and the `N` slots per level:
+
+- **Atoms.**  `N` slots per level from the first state, the unused ones masked (`State.on`, as
+  before).  The fit therefore starts on lists (the slots cannot be enumerated).  A level that
+  fills its slots still doubles them; that is recorded (`event = "slots doubled"`).
+- **Lists.**  Width `S` for a state and `2S` for a trial with its twins, as before: two widths.
+- **Table** (`lists.build(room)`).  Room for `N · width` rows, as many as the lists can hold.
+  A table built from one of fixed sizes has fixed sizes (`Paths.room`).
+- **Groups of rows** (`model.shared(room)`).  The grouping by the atoms up to a level has room
+  for every combination of slots up to it (or every row, if fewer); the grouping by the atoms
+  from the level on has the same, but at most `Constants.group_room = 4096`.  Both always have
+  arrays, and which one the level's sum of blocks goes by is a value, not a size
+  (`Paths.side`, read by `descent.positions` through `lax.cond`): the grouping by the atoms
+  from the level on when it fits and its room is not more.
+- **Evidence** (`evidence.laplace_alive`).  `model.packed` with room for all `N` slots, so its
+  arrays do not follow the support; the rows are cut into at least `Constants.piece_room = 1024`
+  pieces.  The Hessian is built in compiled code at that size.  Its coordinates in use are then
+  taken out and only they are factored: a coordinate not in use is a row of the identity and
+  does not enter the determinant.  Their number is rounded up to a multiple of 1024 with such
+  coordinates, so that the factor is compiled for few sizes.
+
+What can still change a size: a level doubling its slots; more groups from a level on than
+`group_room` has room for costs time, not a compilation (the level then sums by the other
+grouping); more pieces than `piece_room`.  `run.py --log-compiles` writes every compilation JAX
+does, with its seconds, to `compiles.jsonl`.
+
+The translation rule takes the option too: its slots, lists and table are fixed in the same way,
+and its evidence (`shift._laplace`) is computed on the arrays as they are, so it needs no step
+like `laplace_alive`.  The number of undecided entries it selects is still rounded to powers of
+two from 64.
+
+The price is padding: the table has its full room from the first state, so the early part of a
+fit, where the table is small, does more work per step than without the option.
+
+## Two levels written as one, an option added 2026-12-02
+
+`Constants.fold` (`run.py --fold-levels`, translation rule only; the user's decision after run
+f7a220f7).  What it answers is CLAUDE.md §3.1, which is still open: this is a move, not a
+decision of that section.
+
+What happened in f7a220f7 (d = 1000, K = 20, L = 8, N = 2000): at t = 6.1e-4 the split of the
+large cluster of level 3 was refused by the evidence (+643) and the same split on level 4 was
+accepted (−213).  An atom of a finer level costs less in the determinant, `(d/2) log(1 + N_k
+s_l²/(t d))` with `s_l²` four times smaller, while its two halves are still close.  From there
+every later level held the structure of the level before it, and no move could undo it: the
+transfer acts only where one of the two levels holds a single atom.  Written back on one level
+the same endpoints had a lower `−log Z_t` from soon after (−1,335 at the same `t`, −34,000 by
+t = 4.8e-6), and at σ² the true support had one lower by 232,600 than the fit.
+
+The move (`Fit.folds`, `shift.folded`): for two adjacent levels that both hold several atoms,
+the first is given the pairs of their atoms that hold data, `b_a + (s'/s) b_m` with the weight
+of the pair; every later level takes the atoms of the level after it, scaled so that the shifts
+are the same; the last level is left with one atom at zero.  It is tried with the transfers,
+when no creation and no removal is accepted, and judged like them by `−log Z_t`.
+
+Not derived, and so candidates for CLAUDE.md §6:
+- a pair is kept if it holds at least `lost` data, before the descent and after it (a pair that
+  loses its data in the descent is removed, as `Fit.mend` removes an atom);
+- the fold is proposed only if every level has the slots for it as the arrays are.  This is a
+  limit on the cost of a trial, not a criterion: two levels that are a product of many atoms
+  would otherwise be written out as one level of hundreds of pairs to be refused.
+
+Only this direction is written (into the coarser level, the later ones moving up); the affine
+rule has no fold.

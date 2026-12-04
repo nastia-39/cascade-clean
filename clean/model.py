@@ -63,6 +63,16 @@ class Paths(NamedTuple):
     """For the evidence (``packed``): ``cut[l][k]``, ``l < k``, the rows that hold a path cut
     into pieces of rows through one atom of level ``l`` and one of level ``k`` (``pieces``);
     ``cut[L-1][L-1]`` the same by the atom of the last level.  Empty when not made."""
+    side: tuple = ()
+    """Fixed sizes only (``room``): per level a boolean, whether the level's sum of blocks
+    goes by ``suf`` (true) or by ``pre``.  ``pre`` and ``suf`` then both hold arrays of sizes
+    that do not depend on the table; a ``suf`` that the table's groups do not fit in is not
+    used."""
+    room: Array | None = None
+    """Fixed sizes (``Constants.fixed``): the room for the groups of ``suf``, as a scalar.  A
+    table built from this one (``lists.with_chains``) is then given sizes that depend on the
+    number of data, the width of the lists and the room for atoms only.  ``None``: the sizes
+    follow the table."""
 
 
 class State(NamedTuple):
@@ -118,7 +128,11 @@ def open_paths(cap: tuple[int, ...], level: int) -> tuple[np.ndarray, np.ndarray
     return reps, where[np.arange(lab.shape[0]) - lab[:, level] * stride]
 
 
-def shared(lab: np.ndarray, used: int, cap: tuple[int, ...], least: int = 1) -> tuple[tuple, tuple]:
+def _pow2(n: int) -> int:
+    return 1 << max(0, int(n) - 1).bit_length()
+
+
+def shared(lab: np.ndarray, used: int, cap: tuple[int, ...], least: int = 1, room: int = 0) -> tuple:
     """The rows of a table grouped by what the factors of a row's ``(d r) × (d r)`` block depend
     on.  On level ``l`` the block of a row is ``X_κ ⊗ f_κ f_κᵀ``: ``f_κ`` is the input state of the
     level, the same for the rows that share their atoms before the level, and ``D_κ`` (inside
@@ -128,7 +142,14 @@ def shared(lab: np.ndarray, used: int, cap: tuple[int, ...], least: int = 1) -> 
 
     Returns ``pre`` and ``suf`` as in ``Paths``.  Rows from ``used`` on hold no path and go to a
     group of their own; the group counts are rounded up to powers of two from ``least`` when the
-    table has such rows (compiled code is reused), and a group without rows points at row 0."""
+    table has such rows (compiled code is reused), and a group without rows points at row 0.
+
+    ``room > 0`` (fixed sizes): the sizes do not follow the table.  ``pre`` of a level has room
+    for every combination of the atoms' slots up to the level, or for every row if that is
+    fewer; ``suf`` has the same by the slots from the level on, but at most ``room``.  Where the
+    groups by ``suf`` do not fit, ``suf`` holds one empty group and is not used.  A third value
+    is returned: per level, whether the level's sum goes by ``suf`` (it fits, and its room is
+    not more than that of ``pre``)."""
     lab = np.asarray(lab, np.int64)
     rows, L = lab.shape
     base = np.concatenate([[1], np.cumprod(np.asarray(cap, np.int64))[:-1]])
@@ -136,23 +157,35 @@ def shared(lab: np.ndarray, used: int, cap: tuple[int, ...], least: int = 1) -> 
     head = np.cumsum(term, axis=1)  # the atoms up to and including the level
     tail = np.cumsum(term[:, ::-1], axis=1)[:, ::-1]  # the atoms from the level on
 
-    def groups(codes: np.ndarray) -> tuple[int, tuple[Array, Array]]:
+    def groups(codes: np.ndarray, room_: int | None = None) -> tuple[int, tuple[Array, Array]]:
         _, first, inv = np.unique(codes, return_index=True, return_inverse=True)
         g = len(first)
-        size = g if used == rows else max(least, 1 << g.bit_length())
+        size = room_ if room_ is not None else g if used == rows else max(least, 1 << g.bit_length())
+        if room_ is not None and g >= size:  # no room (fixed sizes): one group without rows, not to be used
+            return g, (jnp.zeros(rows, jnp.int32), jnp.zeros(size, jnp.int32))
         gid = np.full(rows, g, np.int32)
         gid[:used] = inv
         rep = np.zeros(size, np.int32)
         rep[:g] = first
         return g, (jnp.asarray(gid), jnp.asarray(rep))
 
-    pre, suf = [], []
+    pre, suf, side = [], [], []
     for i in range(L):
+        if room:
+            wide = min(rows, _pow2(math.prod(cap[: i + 1]) + 1))
+            narrow = min(rows, _pow2(math.prod(cap[i:]) + 1), room)
+            gp, before = groups(head[:, i], wide)
+            ga, after = groups(tail[:, i], narrow)
+            assert gp < wide, "a table's groups by the atoms before a level always fit"
+            pre.append(before)
+            suf.append(after)
+            side.append(jnp.asarray(ga < narrow and narrow <= wide))
+            continue
         gp, before = groups(head[:, i])
         ga, after = groups(tail[:, i])
         pre.append(before)
         suf.append(after if ga < gp else None)
-    return tuple(pre), tuple(suf)
+    return (tuple(pre), tuple(suf), tuple(side)) if room else (tuple(pre), tuple(suf))
 
 
 def pieces(gid: np.ndarray, live: np.ndarray, size: int = 64, least: int = 256) -> tuple[Array, Array]:
@@ -379,12 +412,14 @@ def from_atoms(thetas: list[np.ndarray], weights: list[np.ndarray], cap: int) ->
     return State(tuple(theta), tuple(w), tuple(on), every_path((cap,) * len(thetas)))
 
 
-def packed(state: State, room: int = 4) -> State:
+def packed(state: State, room: int = 4, least: int = 256) -> State:
     """The same measures with each level's atoms in use moved to the front of arrays cut to
     their number, rounded up to a multiple of ``room``.  For the evidence: the Hessian is then
     built and factored on the coordinates in use, not on the room the arrays hold for more atoms
     (the value does not depend on the order of the atoms).  The lists of §9 are kept, with their
-    rows pointing at the atoms' new places."""
+    rows pointing at the atoms' new places.  ``least``: the least number of pieces the rows are
+    cut into (``pieces``); with ``room`` no less than the atoms a level can hold and ``least``
+    above what the table needs, the arrays have the same sizes whatever the support."""
     cap, theta, w, on, place = [], [], [], [], []
     for th, wt, o in zip(state.theta, state.w, state.on, strict=True):
         o = np.asarray(o)
@@ -417,8 +452,8 @@ def packed(state: State, room: int = 4) -> State:
     cut = [[None] * L for _ in range(L)]
     for i in range(L):
         for k in range(i + 1, L):
-            cut[i][k] = pieces(wide[:, i] * cap[k] + wide[:, k], live)
-    cut[L - 1][L - 1] = pieces(wide[:, L - 1], live)
+            cut[i][k] = pieces(wide[:, i] * cap[k] + wide[:, k], live, least=least)
+    cut[L - 1][L - 1] = pieces(wide[:, L - 1], live, least=least)
     paths = paths._replace(cut=tuple(tuple(row) for row in cut))
     return State(tuple(theta), tuple(w), tuple(on), paths)
 

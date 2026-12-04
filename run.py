@@ -39,6 +39,11 @@ ap.add_argument("--starts", type=int, default=Constants().starts)
 ap.add_argument("--cap", type=int, default=8, help="room for atoms per level at the start (doubles when full)")
 ap.add_argument("--paths", type=int, default=Constants().paths, help="§9: paths sampled per datum once they are not all enumerated")
 ap.add_argument("--every", type=int, default=Constants().every, help="§9: enumerate every path while the arrays hold at most this many")
+ap.add_argument("--fixed-slots", type=int, default=0, metavar="N", help="arrays of fixed sizes (Constants.fixed): N atom slots per level from the start, lists from the first state; overrides --cap")
+ap.add_argument("--log-compiles", action="store_true", help="write every compilation JAX does, with its seconds, to compiles.jsonl in --out")
+ap.add_argument("--judge-at-proposal", action="store_true", help="judge a split or an insertion at the proposed state, before any descent (Constants.at_once)")
+ap.add_argument("--fold-levels", action="store_true", help="--rule shift: also try writing two adjacent levels as one (Constants.fold)")
+ap.add_argument("--score-paths", type=int, default=0, metavar="S", help="--rule shift: paths per datum in the lists the final scores are taken on (default: --paths)")
 ap.add_argument("--keep-heaviest", action="store_true", help="§9: the lists are not drawn; they are updated to the heaviest paths, and only when that does not raise -log Z_t (Constants.keep)")
 ap.add_argument("--with-replacement", action="store_true", help="§9: draw each list with replacement and merge the repeats (default: without replacement)")
 ap.add_argument("--x64", action="store_true", help="double precision (CLAUDE.md §5 says float32)")
@@ -50,6 +55,8 @@ ap.add_argument("--at", type=float, help="with --resume: the t of the stored sta
 ap.add_argument("--elapsed", type=float, help="with --resume: the seconds already spent, if the file does not hold them")
 ap.add_argument("--resume-run", metavar="ID", help="with --resume and --db: the recorded run to go on writing to")
 args = ap.parse_args()
+if args.fixed_slots:
+    args.cap = args.fixed_slots
 if args.x64:
     jax.config.update("jax_enable_x64", True)
 real = np.float64 if args.x64 else np.float32
@@ -67,6 +74,7 @@ truth = truth_state(thetas, weights)
 sigma2 = args.sigma**2
 shifted = args.rule == "shift"
 assert not shifted or args.kind == "toy", "--rule shift: toy scenes"
+assert shifted or not args.fold_levels, "--fold-levels: the translation rule only"
 # the translation rule with fewer data than dimensions: the fit runs in the coordinates of the
 # data's span, with the model's dimension as a number (clean/shift.py)
 basis = shift.span(y) if shifted and y.shape[1] > y.shape[0] else None
@@ -74,6 +82,24 @@ fit_y = y if basis is None else (y @ basis).astype(real)
 kit = shift.kit(float(y.shape[1])) if shifted else None
 out = Path(args.out)
 out.mkdir(parents=True, exist_ok=True)
+if args.log_compiles:  # bookkeeping: JAX reports each stage of each compilation on its logger
+    import logging
+    import re
+
+    class Compiles(logging.Handler):
+        stages = re.compile(r"Finished (tracing \+ transforming|jaxpr to MLIR module conversion|XLA compilation of) (.*?)(?: for pjit)? in ([0-9.eE+-]+) sec")
+        file = open(out / "compiles.jsonl", "a")  # noqa: SIM115
+
+        def emit(self, record: logging.LogRecord) -> None:
+            m = self.stages.match(record.getMessage())
+            if m:
+                self.file.write(json.dumps({"at": time.time(), "stage": m.group(1).split()[0], "fn": m.group(2), "sec": float(m.group(3))}) + "\n")
+                self.file.flush()
+
+    jax_log = logging.getLogger("jax")
+    jax_log.addHandler(Compiles())
+    jax_log.setLevel(logging.DEBUG)
+    jax_log.propagate = False
 stored = None
 if args.resume:
     z = np.load(args.resume)
@@ -91,7 +117,7 @@ if args.resume:
 else:
     (out / "log.jsonl").unlink(missing_ok=True)
 consts = Constants(tol=args.tol, step=args.step, starts=args.starts, paths=args.paths, every=args.every, seed=args.seed,
-                   replace=args.with_replacement, keep=args.keep_heaviest)  # fmt: skip
+                   replace=args.with_replacement, keep=args.keep_heaviest, fixed=bool(args.fixed_slots), fold=args.fold_levels, at_once=args.judge_at_proposal)  # fmt: skip
 print(f"N {y.shape[0]} d {y.shape[1]} scales {scales.tolist()} sigma {args.sigma} truth K {[t.shape[0] for t in thetas]}", flush=True)
 print(f"constants {consts._asdict()}", flush=True)
 
@@ -123,8 +149,8 @@ if args.db:
             fw = [np.asarray(w)[o] for w, o in zip(st.w, on, strict=True)]
             key = jax.random.key(args.seed + 2)
             if t not in target:
-                target[t] = float(shift.listed_nll([th[:, :, 0] for th in thetas], weights, held, scales, t, key, args.paths).mean())
-            fit_nll = shift.listed_nll(fb, fw, held_in, scales, t, key, args.paths) + held_out2 / (2.0 * t)
+                target[t] = float(shift.listed_nll([th[:, :, 0] for th in thetas], weights, held, scales, t, key, args.score_paths or args.paths).mean())
+            fit_nll = shift.listed_nll(fb, fw, held_in, scales, t, key, args.score_paths or args.paths) + held_out2 / (2.0 * t)
             return float(fit_nll.mean()), target[t]
 
         def full(st) -> dict[str, np.ndarray]:
@@ -184,7 +210,7 @@ if shifted:
     def scored(data):
         inside = data if basis is None else (data @ basis).astype(real)
         outside = 0.0 if basis is None else np.sum((data - inside @ basis.T).astype(np.float64) ** 2, axis=1) / (2.0 * sigma2)
-        return shift.listed_nll(fb, fw, inside, scales, sigma2, key, args.paths) + outside, shift.listed_nll(tb, weights, data, scales, sigma2, key, args.paths)
+        return shift.listed_nll(fb, fw, inside, scales, sigma2, key, args.score_paths or args.paths) + outside, shift.listed_nll(tb, weights, data, scales, sigma2, key, args.score_paths or args.paths)
 
     held_fit, held_truth = scored(held)
     diff = held_fit - held_truth

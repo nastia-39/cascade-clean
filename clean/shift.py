@@ -493,6 +493,69 @@ def transferred(state: State, scales: np.ndarray, level: int, up: bool) -> State
     return out
 
 
+@functools.partial(jax.jit, static_argnames=("level",))
+def _pair_mass(state: State, y: Array, scales: Array, t: Array, *, level: int) -> Array:
+    """``(cap_l, cap_{l+1})``: the data on each pair of atoms of ``level`` and the next,
+    ``Σ_n Σ_{κ ∋ (l,a), (l+1,m)} r_{n,κ}``."""
+    idx, lab = state.paths.idx, state.paths.lab
+    _, r, _ = respond(state, y, scales, t, idx)
+    hi = state.w[level + 1].shape[0]
+    both = lab[:, level] * hi + lab[:, level + 1]
+    slot = jnp.broadcast_to(both[None, :] if idx is None else both[idx], r.shape).reshape(-1)
+    return jax.ops.segment_sum(r.reshape(-1), slot, state.w[level].shape[0] * hi).reshape(-1, hi)
+
+
+def folded(state: State, scales: np.ndarray, level: int, mass: np.ndarray, keep: np.ndarray) -> State | None:
+    """Two levels written as one (``Constants.fold``).  Two shifts in a row are one, so the pair
+    of atoms ``(a, m)`` of ``level`` and the next is the atom ``b_a + (s'/s) b_m`` of ``level``;
+    the pairs ``keep`` become its atoms, with the weights ``mass / Σ mass`` (the weight step of
+    §3 for those atoms).  Every later level takes the atoms of the level after it, scaled so
+    that their shifts are the same, and the last level is left with one atom at zero.  The
+    endpoints through the kept pairs do not change.  The arrays keep their sizes and must have
+    the room.  ``None`` if a datum would be left without a listed path."""
+    theta, w, on = _moves._arrays(state)
+    L = len(w)
+    lo, hi = level, level + 1
+    pairs = np.argwhere(keep & on[lo][:, None] & on[hi][None, :])
+    ratio = float(scales[hi]) / float(scales[lo])
+    new = theta[lo][pairs[:, 0]].astype(np.float64) + ratio * theta[hi][pairs[:, 1]].astype(np.float64)
+    share = np.asarray(mass, np.float64)[pairs[:, 0], pairs[:, 1]]
+    later = [(np.flatnonzero(on[j + 1]), float(scales[j + 1]) / float(scales[j])) for j in range(hi, L - 1)]
+    moved = [(theta[j + 1][at].astype(np.float64) * r, w[j + 1][at].copy()) for (at, r), j in zip(later, range(hi, L - 1), strict=True)]
+    for lv in range(lo, L):
+        theta[lv][:] = 0.0
+        w[lv][:] = 0.0
+        on[lv][:] = False
+    theta[lo][: len(pairs)] = new
+    w[lo][: len(pairs)] = share / share.sum()
+    on[lo][: len(pairs)] = True
+    for j, (atoms, weights_) in zip(range(hi, L - 1), moved, strict=True):
+        theta[j][: len(atoms)] = atoms
+        w[j][: len(atoms)] = weights_ / weights_.sum()
+        on[j][: len(atoms)] = True
+    w[L - 1][0] = 1.0
+    on[L - 1][0] = True
+    out = _moves._state(theta, w, on, state.paths)
+    if state.paths.idx is not None:  # §9: the listed paths through the kept pairs, renamed
+        chains = np.array(state.paths.chains)
+        ok = (chains >= 0).all(-1)
+        safe = np.where(ok[..., None], chains, 0)
+        to = np.full(keep.shape, -1)
+        to[pairs[:, 0], pairs[:, 1]] = np.arange(len(pairs))
+        cols = [safe[..., j] for j in range(lo)] + [to[safe[..., lo], safe[..., hi]]]
+        for (at, _), j in zip(later, range(hi, L - 1), strict=True):
+            rank = np.full(len(on[j + 1]), -1)
+            rank[at] = np.arange(len(at))
+            cols.append(rank[safe[..., j + 1]])
+        cols.append(np.zeros_like(safe[..., 0]))
+        renamed = np.stack(cols, axis=-1)
+        good = ok & (renamed >= 0).all(-1)
+        if not good.any(axis=1).all():
+            return None
+        out = _lists.with_chains(out, np.where(good[..., None], renamed, -1))
+    return out
+
+
 def listed_nll(bs: list[np.ndarray], ws: list[np.ndarray], y: np.ndarray, scales: np.ndarray, t: float,
                key: Array, size: int, tol: float = 1e-3) -> np.ndarray:  # fmt: skip
     """``−log p_t(y_n)`` per datum for a law given by its atoms ``(K_l, m)`` and weights, without
@@ -541,6 +604,7 @@ def kit(d: float | None = None) -> SimpleNamespace:
 
     moves = SimpleNamespace(
         splits=splits, ghosts=_ghosts, separations=_separations, split_root=split_root, transferred=transferred,
+        pair_mass=_pair_mass, folded=folded,
         free_slot=_moves.free_slot, with_split=_moves.with_split, with_ghost=_moves.with_ghost,
         without=_moves.without, merged=_moves.merged,
     )  # fmt: skip
