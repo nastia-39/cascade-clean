@@ -58,6 +58,7 @@ __all__ = [
     "solve_triangular",
     "sorted_places",
     "split_key",
+    "stop_gradient",
     "top",
     "tiny",
     "tree_add",
@@ -95,6 +96,11 @@ def value_and_grad[P](f: Callable[[P], Scalar]) -> Callable[[P], tuple[Scalar, P
     """``x ↦ (f(x), df(x))`` in one reverse pass.  The partials have the pytree shape of ``x``:
     they are a covector, not yet a gradient."""
     return jax.value_and_grad(f)
+
+
+def stop_gradient[P](x: P) -> P:
+    """``x`` as a constant: no derivative is taken through it."""
+    return jax.lax.stop_gradient(x)
 
 
 def jvp[P, R](f: Callable[[P], R], x: P, dx: P) -> tuple[R, R]:
