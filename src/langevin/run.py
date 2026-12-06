@@ -34,7 +34,7 @@ import numpy as np
 from clean.scene import draw_shift
 
 from clear.cascade import Cascade
-from clear.lists import PathLists, listed_log_likelihood, updated
+from clear.lists import listed_log_likelihood, updated
 from clear.measure import AtomicMeasure
 from clear.observation import Gaussian
 from clear.rule import Affine, Translation
@@ -47,6 +47,7 @@ from langevin.dynamics import (
     from_prior,
     potential,
     rested,
+    sought,
     stiffness,
     tiered,
     traced,
@@ -147,6 +148,13 @@ ap.add_argument(
     help="with --each: the curvature of each coordinate is the sum over the data of the squares of their gradients, with its correction (for paths kept: --all-paths)",
 )
 ap.add_argument(
+    "--stop",
+    type=int,
+    default=0,
+    help="stop cooling once the held-out −ℓ at the running t (the data as they are, the kernel of variance t) has been above its best this many temperatures in a row, and return the fit at the best; "
+    "that t is then the noise the data support, for when σ is not known (0: cool to σ²)",
+)
+ap.add_argument(
     "--rest",
     type=float,
     default=4.0,
@@ -222,6 +230,8 @@ def equal_scene(count: int, held_count: int):
     atoms = [
         rng.normal(size=(k, dimension, wide)).astype(real) / np.sqrt(dimension) for k in args.ks
     ]
+    if args.affine:
+        atoms[0][:, :, 1:] = 0.0  # level 0 moves x_0 = 0: its A is no parameter of the model
     for k in args.ks:
         rng.dirichlet(np.ones(k))  # drawn and left unused: the stream of draw_shift
     shares = [np.full(k, 1.0 / k, real) for k in args.ks]
@@ -263,13 +273,16 @@ truth = Cascade(
 )  # fmt: skip
 
 _updated = jax.jit(updated)
+_sought = jax.jit(lambda cascade, points: sought(cascade, points, args.paths, 4 * args.paths))
 _listed = jax.jit(listed_log_likelihood)
 
 
 def listed(cascade, points, most: int = 20):
-    """Lists of ``--paths`` paths for ``points``, from one path a datum, improved one level at
-    a time until the listed mass stops rising; and ``log p`` of each datum on its list."""
-    lists = PathLists.single(cascade.levels, points.shape[0], args.paths)
+    """Lists of ``--paths`` paths for ``points``: found from the coarsest level down
+    (``langevin.dynamics.sought``, four times as many prefixes kept a datum), then improved
+    one level at a time until the listed mass stops rising; and ``log p`` of each datum on its
+    list."""
+    lists = _sought(cascade, points)
     before = -math.inf
     for _ in range(most):
         lists = _updated(cascade, lists, points)
@@ -285,6 +298,17 @@ def score(cascade, points, variance: float) -> np.ndarray:
     seen = cascade.with_observation(Gaussian(at(variance)))
     constant = 0.5 * dimension * math.log(2.0 * math.pi * variance)
     return -np.asarray(listed(seen, points)[1], np.float64) - constant
+
+
+_held: dict[float, float] = {}
+
+
+def held_at(cascade, t: float) -> float:
+    """``−log p_t`` per held-out datum for the fit as it is at the temperature ``t`` (scored
+    once a temperature: the recorder and ``--stop`` read the same number)."""
+    if t not in _held:
+        _held[t] = float(score(cascade, held_data, t).mean())
+    return _held[t]
 
 
 def flat(atoms) -> np.ndarray:
@@ -317,7 +341,7 @@ if args.db:
     def held_score(state, t: float) -> tuple[float, float]:
         if t not in target:
             target[t] = float(score(truth, held_data, t).mean())
-        return float(score(state.cascade, held_data, t).mean()), target[t]
+        return held_at(state.cascade, t), target[t]
 
     def shown(state) -> dict[str, np.ndarray]:
         arrays = {}
@@ -441,6 +465,7 @@ walk = begun(
     data,
 )
 began = time.time()
+best, best_t, best_walk, worse, ended = math.inf, sigma2, None, 0, sigma2
 taken, tau = (
     0,
     0.0,
@@ -504,6 +529,17 @@ try:
         if recorder:
             recorder.shown = None  # the support never changes: a snapshot at every temperature
             recorder.sink(row, as_state(walk.cascade))
+        if args.stop > 0:
+            held_now = held_at(walk.cascade, t) + constant  # with the kernel's constant
+            if held_now < best:
+                best, best_t, best_walk, worse = held_now, t, walk, 0
+            else:
+                worse += 1
+            if worse >= args.stop and best_walk is not None:
+                print(f"stopped at t = {t:.3g}: the held-out -ll/N {held_now:.3f} has been above its best "
+                      f"{best:.3f} (at t = {best_t:.3g}) for {worse} temperatures; the fit returned is that one", flush=True)  # fmt: skip
+                walk, ended = best_walk, best_t
+                break
 except BaseException as err:  # a recorded run must not stay "running"
     if recorder:
         recorder.db.finish(recorder.run_id, time.time() - began, repr(err) or type(err).__name__)
@@ -512,11 +548,11 @@ elapsed = time.time() - began
 
 # --------------------------------------------------------------------------- the divergence
 fit = walk.cascade
-difference = score(fit, held_data, sigma2) - score(truth, held_data, sigma2)
+difference = score(fit, held_data, ended) - score(truth, held_data, ended)
 kl, se = float(difference.mean()), float(difference.std(ddof=1) / math.sqrt(difference.shape[0]))
 summary = {
     "atoms": args.atoms, "truth_K": list(args.ks), "kl": kl, "kl_se": se, "kl_median": float(np.median(difference)),
-    "train_nll_fit": float(score(fit, data, sigma2).mean()), "train_nll_truth": float(score(truth, data, sigma2).mean()),
+    "scored_at": ended, "train_nll_fit": float(score(fit, data, ended).mean()), "train_nll_truth": float(score(truth, data, ended).mean()),
     "seconds": round(elapsed, 1), "tau": tau, "steps": taken, "temperatures": len(temperatures), "precision": "float32",
     "constants": {"caution": args.caution, "noise": args.noise, "hot": args.hot, "prior": args.prior, "mobility": args.mobility, "spring": args.spring, "sharp": args.sharp, "mass": args.mass, "evidence": args.evidence, "dirichlet": args.dirichlet, "rest": args.rest, "each": args.each, "seen": args.seen, "all_paths": args.all_paths, "centre": args.centre, "affine": args.affine, "noised": args.noised, "floor": args.floor, "release": args.release, "no_scales": args.no_scales, "drawn": args.draw, "settle": args.settle, "most": args.most, "steps": args.steps, "step": args.step, "paths": args.paths},
 }  # fmt: skip

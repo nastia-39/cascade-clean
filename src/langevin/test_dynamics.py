@@ -29,6 +29,7 @@ from langevin.dynamics import (  # noqa: E402
     potential,
     reached,
     rested,
+    sought,
     stepped,
     stiffness,
     surface,
@@ -825,4 +826,42 @@ def test_the_affine_walk_keeps_the_priors():
     np.testing.assert_allclose(jnp.mean(seen, axis=0), 1.0 / 3, atol=0.02)
     np.testing.assert_allclose(jnp.var(seen, axis=0), 2 / (9 * 4), rtol=0.15)
     np.testing.assert_allclose(jnp.mean(places, axis=0), 0.0, atol=0.04)
-    np.testing.assert_allclose(jnp.var(places, axis=0), 1.0 / DIMENSION / 0.95, rtol=0.12)
+    spread = jnp.var(places, axis=0)
+    np.testing.assert_allclose(spread[0][:, :, :1], 1.0 / DIMENSION / 0.95, rtol=0.12)
+    np.testing.assert_allclose(spread[1], 1.0 / DIMENSION / 0.95, rtol=0.12)
+    assert jnp.all(places[:, 0, :, :, 1:] == 0.0)  # the A of level 0 is not walked
+
+
+def test_the_affine_walk_leaves_the_linear_part_of_level_zero_at_zero():
+    """Level 0 moves ``x_0 = 0``: its ``A`` is no parameter; it starts at zero and no step
+    moves it, while its ``b`` and the ``A`` of level 1 move."""
+    cascade, data = affine_scene(2, 3, 5)
+    assert jnp.all(cascade.atoms[0][:, :, 1:] == 0.0)
+    walk = begun(cascade, every(cascade, COUNT), data)
+    pace = Pace(caution=0.1, noise=1.0, mass=1.0, dirichlet=1.0, each=True, seen=True)
+    for step in range(5):
+        walk = stepped(walk, data, jx.key(step), pace)
+    assert jnp.all(walk.cascade.atoms[0][:, :, 1:] == 0.0)
+    assert jnp.all(walk.cascade.atoms[0][:, :, 0] != cascade.atoms[0][:, :, 0])
+    assert jnp.all(walk.cascade.atoms[1] != cascade.atoms[1])
+    assert jnp.isfinite(unrest(walk))
+
+
+@pytest.mark.parametrize("affine", [False, True])
+def test_the_search_from_the_coarsest_level_finds_the_heaviest_paths(affine):
+    """At a cold ``t`` the paths ``sought`` lists for a datum are its heaviest ones among all,
+    for either rule, and they are distinct."""
+    drawn = from_prior(jx.key(2), 3, 4, DIMENSION, 1e-4, jnp.float64, affine=affine)
+    data = jax.vmap(drawn.sample)(jx.split_key(jx.key(3), COUNT))
+    whole = every(drawn, COUNT)
+    ends = reached(drawn.rule, drawn.scales, drawn.atoms, whole.slots)[-1]
+    weight = sum(
+        jnp.log(level.weights)[whole.slots[..., index]] for index, level in enumerate(drawn.levels)
+    )
+    mark = weight - 0.5 * jnp.sum((data[:, None, :] - ends) ** 2, axis=-1) / 1e-4
+    found = sought(drawn, data, 3, 12)
+    assert bool(jnp.all(found.listed))
+    order = jnp.argsort(-mark, axis=1)[:, :3]
+    best = jnp.take_along_axis(whole.slots, order[:, :, None], axis=1)
+    np.testing.assert_array_equal(found.slots[:, 0], best[:, 0])
+    np.testing.assert_array_equal(found.slots, best)

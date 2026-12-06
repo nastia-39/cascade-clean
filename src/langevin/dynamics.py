@@ -389,19 +389,30 @@ def from_prior(
     ``N(0, 1/d)``) with equal weights, under the translation rule, the scales of the page and
     Gaussian noise of ``variance``.  The prior is where the dynamics rest when ``t`` is high.
     ``rho``: the scales are ``s_l = ρ^l``; at 1 there are none, an atom is its shift of the
-    state, ``x_l = x_{l−1} + b``, and the levels are alike."""
+    state, ``x_l = x_{l−1} + b``, and the levels are alike.  ``affine``: the affine rule, an
+    atom ``[b A]``; the ``A`` of level 0 is zero and stays so (``_read``)."""
     keys = jx.split_key(key, depth)
     width = jnp.sqrt(jx.asarray(dimension, dtype))
 
     def level(index: int) -> AtomicMeasure[Array]:
         shape = (atoms, dimension, dimension + 1) if affine else (atoms, dimension)
         drawn = jx.normal(keys[index], shape, dtype) / width
+        if affine and index == 0:
+            drawn = drawn * _read(dimension, dtype)
         return AtomicMeasure[Array].full(drawn, jx.ones((atoms,), dtype))
 
     levels = tuple(level(index) for index in range(depth))
     scales = jx.asarray([rho ** (level + 1) for level in range(depth)], dtype)
     rule = Affine(dimension) if affine else Translation(dimension)
     return Cascade(levels, rule, Gaussian(variance), scales)
+
+
+def _read(dimension: int, dtype: jx.DTypeLike = None) -> Array:
+    """Which coordinates of a level-0 atom ``[b A]`` of the affine rule the model reads,
+    ``(d + 1,)``: 1 for ``b``, 0 for ``A``.  Level 0 moves ``x_0 = 0``, so ``A x_0 = 0`` whatever
+    ``A`` is: its ``A`` is no parameter of the model, and the walk holds it at zero (no drift,
+    no noise, and so out of ``unrest``)."""
+    return jnp.concatenate([jx.ones((1,), dtype), jx.zeros((dimension,), dtype)])
 
 
 def _still(cascade: Cascade[Array, Array]) -> Sway:
@@ -656,6 +667,55 @@ def reached(
             move = taken
         states.append(states[-1] + scales[index] * move)
     return tuple(states)
+
+
+def sought(cascade: Cascade[Array, Array], points: Array, size: int, width: int) -> PathLists:
+    """Lists of ``size`` paths for ``points`` ``(N, d)`` found from the coarsest level down,
+    keeping ``width ≥ size`` prefixes a datum at every level (a beam).  A prefix that has
+    reached the state ``x`` after level ``l`` with mass ``π`` is scored as if everything finer
+    were one Gaussian with the prior's spread about ``x``:
+
+        log π − |y − x|² / 2(t + ρ) − (d/2) log(t + ρ),      ρ = Σ_{m>l} s_m² v(x),
+
+    ``v`` the prior variance of one coordinate of an increment, ``1/d`` for a translation and
+    ``(1 + |x|²)/d`` for an affine atom at ``x``; after the last level ``ρ = 0`` and the score
+    is the path's own ``log π k_t(y − e)``.  Unlike a search that changes one level of one
+    path at a time (``updated``), this does not depend on where it starts: from the path
+    through the first atom of every level, which may be an atom without data far from all of
+    them, that search leaves a share of the data on paths whose coarse levels are wrong."""
+    rule, scales, variance = cascade.rule, cascade.scales, _kernel(cascade)
+    dimension, depth = rule.dimension, cascade.depth
+    spread = 1.0 / cascade.prior.precision
+    finer = jnp.concatenate([jnp.cumsum(scales[::-1] ** 2)[::-1][1:], jx.zeros((1,), scales.dtype)])
+
+    def one(point: Array) -> tuple[Array, Array]:
+        states = jx.zeros((width, dimension), scales.dtype)
+        masses = jnp.where(jx.arange(width) == 0, 0.0, -jnp.inf).astype(scales.dtype)
+        paths = jx.zeros((width, depth), int)
+        marks = masses
+        for index, level in enumerate(cascade.levels):
+            atoms = level.atoms
+            if isinstance(rule, Affine):
+                turned = jnp.swapaxes(Affine.matrix(atoms) @ states.T, 1, 2)  # (Q, width, d)
+                move = Affine.offset(atoms)[None, :, :] + jnp.swapaxes(turned, 0, 1)
+            else:
+                move = jnp.broadcast_to(atoms[None, :, :], (width, *atoms.shape))
+            placed = states[:, None, :] + scales[index] * move  # (width, Q, d)
+            mass = masses[:, None] + jnp.log(level.weights)[None, :]
+            wide = spread * finer[index]
+            if isinstance(rule, Affine):
+                wide = wide * (1.0 + jnp.sum(placed**2, axis=-1))
+            around = variance + wide
+            apart = jnp.sum((point - placed) ** 2, axis=-1)
+            mark = mass - 0.5 * apart / around - 0.5 * dimension * jnp.log(around)
+            marks, best = jx.top_k(mark.reshape(-1), width)
+            before, taken = best // level.slots, best % level.slots
+            states, masses = placed[before, taken], mass[before, taken]
+            paths = paths[before].at[:, index].set(taken)
+        return paths[:size], jnp.isfinite(marks[:size])
+
+    slots, listed = jx.vmap(one)(points)
+    return PathLists(slots, listed)
 
 
 def force(
@@ -986,6 +1046,9 @@ def stepped(walk: Walk, data: Array, key: PRNGKeyArray, pace: Pace) -> Walk:
             firm = pace.prior * precision + square
             pace_of_atoms = pace.caution * own[index] / firm
             curl = -pace.noise * pace.caution * own[index] * slope / firm**2
+            if isinstance(cascade.rule, Affine) and index == 0:
+                read = _read(atoms.shape[-2], data.dtype)
+                pace_of_atoms, curl = pace_of_atoms * read, curl * read
             stiff = pace.dirichlet * (1.0 + level.slots * has) + apart
             pace_of_logits = pace.mass * pace.caution / stiff
             leans = pace.dirichlet * level.slots * has * (1.0 - has) + turn

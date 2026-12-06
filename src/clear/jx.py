@@ -215,6 +215,12 @@ def arange(n: int) -> Array:
     return jnp.arange(n)
 
 
+def top_k(a: Array, k: int) -> tuple[Array, Array]:
+    """The ``k`` largest entries along the last axis, largest first, and where they are."""
+    values, places = jax.lax.top_k(a, k)
+    return values, places
+
+
 def pad_rows(a: Array, rows: int) -> Array:
     """``a`` ``(m, n)`` with ``rows`` rows of zeros after its own."""
     return jnp.pad(a, ((0, rows), (0, 0)))
