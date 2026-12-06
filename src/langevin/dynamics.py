@@ -246,7 +246,7 @@ from clear.jx import Scalar
 from clear.lists import PathLists, heaviest_distinct, substituted_endpoints, updated
 from clear.measure import AtomicMeasure
 from clear.observation import Gaussian
-from clear.rule import Translation
+from clear.rule import Affine, Rule, Translation
 
 __all__ = [
     "LEAST_LOGIT",
@@ -383,6 +383,7 @@ def from_prior(
     variance: float | Scalar,
     dtype: jx.DTypeLike = None,
     rho: float = 0.5,
+    affine: bool = False,
 ) -> Cascade[Array, Array]:
     """``atoms`` atoms on each of ``depth`` levels, drawn from the prior (every coordinate
     ``N(0, 1/d)``) with equal weights, under the translation rule, the scales of the page and
@@ -393,12 +394,14 @@ def from_prior(
     width = jnp.sqrt(jx.asarray(dimension, dtype))
 
     def level(index: int) -> AtomicMeasure[Array]:
-        drawn = jx.normal(keys[index], (atoms, dimension), dtype) / width
+        shape = (atoms, dimension, dimension + 1) if affine else (atoms, dimension)
+        drawn = jx.normal(keys[index], shape, dtype) / width
         return AtomicMeasure[Array].full(drawn, jx.ones((atoms,), dtype))
 
     levels = tuple(level(index) for index in range(depth))
     scales = jx.asarray([rho ** (level + 1) for level in range(depth)], dtype)
-    return Cascade(levels, Translation(dimension), Gaussian(variance), scales)
+    rule = Affine(dimension) if affine else Translation(dimension)
+    return Cascade(levels, rule, Gaussian(variance), scales)
 
 
 def _still(cascade: Cascade[Array, Array]) -> Sway:
@@ -611,6 +614,8 @@ def potential(walk: Walk, pace: Pace) -> Scalar:
         + pace.prior * walk.cascade.log_prior
         + pace.dirichlet * weight_prior(walk.cascade)
     )
+    if isinstance(walk.cascade.rule, Affine):
+        return -held
     placed = (
         charge(walk.cascade, count, pace.sharp)[0] + toll(walk.cascade, count, pace.evidence)[0]
     )
@@ -624,6 +629,33 @@ def _variance(cascade: Cascade[Array, Array]) -> float | Scalar:
     if not isinstance(cascade.observation, Gaussian):
         raise TypeError("the closed forms here are those of Gaussian noise")
     return cascade.observation.variance
+
+
+def _kernel(cascade: Cascade[Array, Array]) -> float | Scalar:
+    """``t``, for either rule."""
+    if not isinstance(cascade.rule, Translation | Affine):
+        raise TypeError("the rule is a translation or affine")
+    if not isinstance(cascade.observation, Gaussian):
+        raise TypeError("the closed forms here are those of Gaussian noise")
+    return cascade.observation.variance
+
+
+def reached(
+    rule: Rule[Array], scales: Array, atoms: tuple[Array, ...], slots: Array
+) -> tuple[Array, ...]:
+    """``(x_0, …, x_L)`` along every listed path, each ``(N, S, d)``: the input state of every
+    level, then the endpoint, from ``x_0 = 0`` by ``x_{l+1} = x_l + s_l φ(x_l; θ)`` with the
+    atom of ``slots`` ``(N, S, L)`` on each level.  For the translation rule ``φ = b``; for the
+    affine rule ``φ = b + A x``."""
+    states = [jx.zeros((*slots.shape[:-1], rule.dimension), scales.dtype)]
+    for index, placed in enumerate(atoms):
+        taken = placed[slots[..., index]]
+        if isinstance(rule, Affine):
+            move = Affine.offset(taken) + (Affine.matrix(taken) @ states[-1][..., None])[..., 0]
+        else:
+            move = taken
+        states.append(states[-1] + scales[index] * move)
+    return tuple(states)
 
 
 def force(
@@ -745,29 +777,21 @@ def surface(
             for level, placed, odd in zip(cascade.levels, atoms, odds, strict=True)
         )
     )
-    _variance(here)
+    _kernel(here)
     observation = here.observation
-    endpoints = sum(
-        (
-            here.scales[index] * placed[lists.slots[..., index]]
-            for index, placed in enumerate(atoms)
-        ),
-        jx.zeros((*lists.listed.shape, here.rule.dimension), data.dtype),
-    )
+    endpoints = reached(here.rule, here.scales, atoms, lists.slots)[-1]
 
-    def seen(datum: Array, reached: Array) -> Array:
+    def seen(datum: Array, ends: Array) -> Array:
         def of_endpoint(endpoint: Array) -> Scalar:
             return observation.log_density(datum, Point(endpoint))
 
-        return jx.vmap(of_endpoint)(reached)
+        return jx.vmap(of_endpoint)(ends)
 
     weights = sum(
         (odd[lists.slots[..., index]] for index, odd in enumerate(odds)),
         jx.zeros(lists.listed.shape, data.dtype),
     )
     held = jnp.sum(shares * (jx.vmap(seen)(data, endpoints) + weights))
-    count = data.shape[0]
-    placed = charge(here, count, pace.sharp)[0] + toll(here, count, pace.evidence)[0]
     priors = pace.prior * here.log_prior + pace.dirichlet * sum(
         (
             jnp.sum(jnp.where(level.support, odd, 0.0))
@@ -775,6 +799,10 @@ def surface(
         ),
         jx.zeros((), data.dtype),
     )
+    if isinstance(here.rule, Affine):  # the spring and the charges are those of translations
+        return -held - priors
+    count = data.shape[0]
+    placed = charge(here, count, pace.sharp)[0] + toll(here, count, pace.evidence)[0]
     return confinement(here, pace.spring) + placed - held - priors
 
 
@@ -782,42 +810,59 @@ def observed(
     cascade: Cascade[Array, Array], lists: PathLists, shares: Array, data: Array
 ) -> tuple[tuple[Array, Array, Array, Array], ...]:
     """For each level, from the data that are there (``Pace.seen``, the top of this file):
-    ``(s_l² / t²) Σ_n A²`` ``(slots, d)`` and its derivative in the atom's own coordinate; and
+    ``Σ_n a_n²``, shaped like the atoms of the level, with ``a_n`` the derivative of
+    ``log p(y_n)`` in each coordinate of each atom, and its derivative in that coordinate; and
     ``Σ_n (r − w)²`` ``(slots,)`` and its derivative in the atom's own logit.  ``shares``
-    ``(N, S)``: the responsibilities of the data for their listed paths."""
-    variance = _variance(cascade)
-    endpoints = sum(
-        (
-            cascade.scales[index] * level.atoms[lists.slots[..., index]]
-            for index, level in enumerate(cascade.levels)
-        ),
-        jx.zeros((*lists.listed.shape, cascade.rule.dimension), data.dtype),
-    )
-    left = data[:, None, :] - endpoints
+    ``(N, S)``: the responsibilities of the data for their listed paths.
+
+    Along a path the endpoint is affine in the atom of level ``l`` with the others held:
+    ``∂e/∂θ_{ij} = s_l M[:, i] φ_j``, with ``φ = (1, x_l)`` the input state of the level under
+    the affine rule (``φ = 1`` under the translation rule) and ``M = Π_{m > l} (I + s_m A_m)``
+    what the later levels do to a move of the state (``I`` under the translation rule).  So for
+    a path ``κ`` through the atom, ``g_κ = (s_l / t) (Mᵀ(y − e_κ))_i φ_j`` and
+    ``h_κ = −(s_l² / t) ‖M[:, i]‖² φ_j²`` are the first and second derivatives of
+    ``log k_t(y − e_κ)``, and
+
+        a = Σ_{κ ∋ k} r_κ g_κ,        ∂a/∂θ = Σ_{κ ∋ k} r_κ (g_κ² + h_κ) − a²."""
+    variance = _kernel(cascade)
+    rule, depth, dimension = cascade.rule, cascade.depth, cascade.rule.dimension
+    affine = isinstance(rule, Affine)
+    states = reached(rule, cascade.scales, cascade.atoms, lists.slots)
+    pulled = data[:, None, :] - states[-1]  # Mᵀ(y − e), from the last level back
+    lengths = jx.ones(pulled.shape, data.dtype)  # ‖M[:, i]‖²
+    carried = None  # M, (N, S, d, d), under the affine rule
     found: list[tuple[Array, Array, Array, Array]] = []
-    for index, level in enumerate(cascade.levels):
+    for index in range(depth - 1, -1, -1):
+        level = cascade.levels[index]
         room, weights = level.slots, level.weights
         scale = cascade.scales[index]
-        steep = scale / variance
+        through = lists.slots[..., index]
+        if affine:
+            ones = jx.ones((*through.shape, 1), data.dtype)
+            features = jnp.concatenate([ones, states[index]], axis=-1)  # φ, (N, S, d + 1)
+            first = (scale / variance) * pulled[..., :, None] * features[..., None, :]
+            second = -(scale**2 / variance) * lengths[..., :, None] * features[..., None, :] ** 2
+        else:
+            first = (scale / variance) * pulled
+            second = -(scale**2 / variance) * lengths
 
         def of_datum(
             share: Array,
-            gaps: Array,
-            through: Array,
+            slope: Array,
+            bend: Array,
+            passed: Array,
             room: int = room,
             weights: Array = weights,
-            steep: Array = steep,
-            scale: Array = scale,
         ) -> tuple[Array, Array, Array, Array]:
-            held = jx.segment_sum(share, through, room)
-            first = jx.segment_sum(share[:, None] * gaps, through, room)
-            second = jx.segment_sum(share[:, None] * gaps**2, through, room)
-            bend = steep**2 * (second - first**2) - steep * scale * held[:, None]
+            wide = share.reshape(share.shape + (1,) * (slope.ndim - 1))
+            held = jx.segment_sum(share, passed, room)
+            mean = jx.segment_sum(wide * slope, passed, room)
+            curved = jx.segment_sum(wide * (slope**2 + bend), passed, room) - mean**2
             off = held - weights
             turn = held * (1.0 - held) - weights * (1.0 - weights)
-            return (steep * first) ** 2, 2.0 * steep * first * bend, off**2, 2.0 * off * turn
+            return mean**2, 2.0 * mean * curved, off**2, 2.0 * off * turn
 
-        each = jx.vmap(of_datum)(shares, left, lists.slots[..., index])
+        each = jx.vmap(of_datum)(shares, first, second, through)
         found.append(
             (
                 jnp.sum(each[0], axis=0),
@@ -826,7 +871,16 @@ def observed(
                 jnp.sum(each[3], axis=0),
             )
         )
-    return tuple(found)
+        if affine and index > 0:  # one level back: M ← M (I + s_l A), Mᵀ(y − e) likewise
+            turned = scale * Affine.matrix(level.atoms)[through]  # (N, S, d, d)
+            pulled = pulled + (pulled[..., None, :] @ turned)[..., 0, :]
+            if carried is None:
+                carried = jnp.broadcast_to(
+                    jx.eye(dimension, data.dtype), (*through.shape, dimension, dimension)
+                )
+            carried = carried + carried @ turned
+            lengths = jnp.sum(carried**2, axis=-2)
+    return tuple(reversed(found))
 
 
 def stepped(walk: Walk, data: Array, key: PRNGKeyArray, pace: Pace) -> Walk:
@@ -889,12 +943,17 @@ def stepped(walk: Walk, data: Array, key: PRNGKeyArray, pace: Pace) -> Walk:
         else:
             present, shares = walk.lists, walk.found.shares
         down, tilt = slopes_at(cascade, present, shares)
-        rate = stiffness(cascade, present, shares, pace.prior, pace.mobility, pace.spring)
+        if isinstance(cascade.rule, Affine):
+            if not (pace.each and pace.seen):
+                raise ValueError("the affine rule walks with the metric of the data that are there")
+            rate = jx.ones((), data.dtype)
+        else:
+            rate = stiffness(cascade, present, shares, pace.prior, pace.mobility, pace.spring)
         kept = None
     if pace.each:
         if tiers is not None:
             raise ValueError("each coordinate at its own curvature is for the levels at one t")
-        variance = _variance(cascade)
+        variance = _kernel(cascade)
         length = jx.asarray(pace.caution, data.dtype)
         if pace.seen:
             if pace.drawn:

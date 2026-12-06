@@ -37,7 +37,7 @@ from clear.cascade import Cascade
 from clear.lists import PathLists, listed_log_likelihood, updated
 from clear.measure import AtomicMeasure
 from clear.observation import Gaussian
-from clear.rule import Translation
+from clear.rule import Affine, Translation
 from langevin.dynamics import (
     Pace,
     begun,
@@ -186,6 +186,11 @@ ap.add_argument(
 )
 ap.add_argument("--seed", type=int, default=0)
 ap.add_argument(
+    "--affine",
+    action="store_true",
+    help="the affine rule: an atom is (logit, b, A) and a state moves by x ← x + s_l (b + A x); truth and start from the prior, every coordinate of b and A N(0, 1/d) (with --equal-weights, --each and --seen)",
+)
+ap.add_argument(
     "--noised",
     action="store_true",
     help="the walk at t sees the data with Gaussian noise of variance t − σ² added (one draw per datum, kept for the whole run and scaled with t): the data pass through the same heat flow as the kernel",
@@ -213,7 +218,10 @@ def equal_scene(count: int, held_count: int):
     """As ``clean.scene.draw_shift``, with the same atoms for a seed, but every atom of a level
     with the same weight."""
     rng = np.random.default_rng(args.seed)
-    atoms = [rng.normal(size=(k, dimension, 1)).astype(real) / np.sqrt(dimension) for k in args.ks]
+    wide = dimension + 1 if args.affine else 1  # [b A], or b alone
+    atoms = [
+        rng.normal(size=(k, dimension, wide)).astype(real) / np.sqrt(dimension) for k in args.ks
+    ]
     for k in args.ks:
         rng.dirichlet(np.ones(k))  # drawn and left unused: the stream of draw_shift
     shares = [np.full(k, 1.0 / k, real) for k in args.ks]
@@ -221,12 +229,18 @@ def equal_scene(count: int, held_count: int):
     def sample(m: int) -> np.ndarray:
         x = np.zeros((m, dimension))
         for level, k in enumerate(args.ks):
-            x = x + scales[level] * atoms[level][rng.choice(k, size=m)][:, :, 0].astype(np.float64)
+            taken = atoms[level][rng.choice(k, size=m)].astype(np.float64)
+            move = taken[:, :, 0]
+            if args.affine:
+                move = move + np.einsum("nij,nj->ni", taken[:, :, 1:], x)
+            x = x + scales[level] * move
         return (x + args.sigma * rng.normal(size=(m, dimension))).astype(real)
 
     return atoms, shares, sample(count), sample(held_count)
 
 
+if args.affine and not (args.equal_weights and args.each and args.seen):
+    raise SystemExit("--affine goes with --equal-weights, --each and --seen")
 if args.equal_weights:
     thetas, weights, y, held = equal_scene(args.n, max(args.n // 4, 200))
 else:
@@ -244,8 +258,8 @@ def at(variance: float):
 
 
 truth = Cascade(
-    tuple(AtomicMeasure.full(jnp.asarray(th[:, :, 0]), jnp.asarray(w)) for th, w in zip(thetas, weights, strict=True)),
-    Translation(dimension), Gaussian(at(sigma2)), jnp.asarray(scales),
+    tuple(AtomicMeasure.full(jnp.asarray(th if args.affine else th[:, :, 0]), jnp.asarray(w)) for th, w in zip(thetas, weights, strict=True)),
+    Affine(dimension) if args.affine else Translation(dimension), Gaussian(at(sigma2)), jnp.asarray(scales),
 )  # fmt: skip
 
 _updated = jax.jit(updated)
@@ -273,6 +287,12 @@ def score(cascade, points, variance: float) -> np.ndarray:
     return -np.asarray(listed(seen, points)[1], np.float64) - constant
 
 
+def flat(atoms) -> np.ndarray:
+    """``[b A]`` as the dashboard reads an affine atom: ``(b, vec A)``, row by row."""
+    a = np.asarray(atoms)
+    return np.concatenate([a[:, :, 0], a[:, :, 1:].reshape(len(a), -1)], axis=1)
+
+
 # ---------------------------------------------------------------------------- the recorder
 recorder = None
 if args.db:
@@ -282,15 +302,15 @@ if args.db:
         "data": y,
         "eval_data": held,
         "scales": scales.astype(np.float64),
-        "group": np.asarray("translation"),
+        "group": np.asarray("affine" if args.affine else "translation"),
     }
     for i, (th, w) in enumerate(zip(thetas, weights, strict=True)):
-        drawn[f"weights_{i}"], drawn[f"atoms_{i}"] = w, th[:, :, 0]
+        drawn[f"weights_{i}"], drawn[f"atoms_{i}"] = w, flat(th) if args.affine else th[:, :, 0]
     # ``metric``, ``paths``, ``slots``, ``fixed_weights``: the dashboard's own words for a method
     extra = {"seed": args.seed, "scales": [float(v) for v in scales], "eval_n": int(held.shape[0]),
              "metric": "langevin", "paths": args.paths, "slots": args.atoms, "fixed_weights": args.mass == 0, "langevin_mass": args.mass, "langevin_evidence": args.evidence, "langevin_dirichlet": args.dirichlet, "langevin_rest": args.rest, "langevin_each": args.each, "langevin_seen": args.seen, "langevin_all_paths": args.all_paths,
              "truth_weights": "equal" if args.equal_weights else "simplex", "langevin_caution": args.caution, "langevin_hot": args.hot, "langevin_noise": args.noise,
-             "langevin_prior": args.prior, "langevin_mobility": args.mobility, "fit_levels": fitted, "walk_seed": args.seed if args.walk_seed is None else args.walk_seed, "langevin_spring": args.spring, "langevin_sharp": args.sharp, "langevin_floor": args.floor, "langevin_release": args.release, "fit_scales": "none" if args.no_scales else "2^-l", "langevin_centre": args.centre, "langevin_noised": args.noised, "langevin_paths": "drawn" if args.draw else "heaviest", "langevin_settle": args.settle, "langevin_most": args.most, "langevin_steps": args.steps, "cooling_step": args.step,
+             "langevin_prior": args.prior, "langevin_mobility": args.mobility, "fit_levels": fitted, "walk_seed": args.seed if args.walk_seed is None else args.walk_seed, "langevin_spring": args.spring, "langevin_sharp": args.sharp, "langevin_floor": args.floor, "langevin_release": args.release, "fit_scales": "none" if args.no_scales else "2^-l", "langevin_centre": args.centre, "langevin_affine": args.affine, "langevin_noised": args.noised, "langevin_paths": "drawn" if args.draw else "heaviest", "langevin_settle": args.settle, "langevin_most": args.most, "langevin_steps": args.steps, "cooling_step": args.step,
              "held_out_paths": args.paths}  # fmt: skip
     target: dict[float, float] = {}
 
@@ -304,8 +324,11 @@ if args.db:
         for i, level in enumerate(state.cascade.levels):
             arrays[f"weights_{i}"] = np.asarray(level.weights, np.float64)
             # in the units of the truth, which the dashboard scales by s_l: a fit without scales is divided by them
-            arrays[f"atoms_{i}"] = np.asarray(level.atoms, np.float32) * float(
-                state.cascade.scales[i] / scales[i]
+            arrays[f"atoms_{i}"] = (
+                flat(np.asarray(level.atoms, np.float32))
+                if args.affine
+                else np.asarray(level.atoms, np.float32)
+                * float(state.cascade.scales[i] / scales[i])
             )
         return arrays
 
@@ -321,7 +344,7 @@ if args.db:
             )  # fmt: skip
         book.close()
     recorder = DbRecorder(args.db, None, args.n, dimension, scales, args.sigma, list(args.ks), extra, args.experiment,
-                          args.label, drawn=drawn, group="translation", score=held_score, shown=shown)  # fmt: skip
+                          args.label, drawn=drawn, group="affine" if args.affine else "translation", score=held_score, shown=shown)  # fmt: skip
     spec = {
         "priors": [
             *([{"Gaussian": {"variance": 1.0 / dimension}}] if args.prior > 0 else []),
@@ -389,7 +412,14 @@ keys = jax.random.split(
     jax.random.key(args.seed if args.walk_seed is None else args.walk_seed), len(temperatures) + 1
 )
 start = from_prior(
-    keys[0], fitted, args.atoms, dimension, at(hot), real, 1.0 if args.no_scales else 0.5
+    keys[0],
+    fitted,
+    args.atoms,
+    dimension,
+    at(hot),
+    real,
+    1.0 if args.no_scales else 0.5,
+    args.affine,
 )
 if args.centre:
     start = Cascade(
@@ -450,18 +480,23 @@ try:
         ]
         # how far the atoms of a level are from their mean, ‖b − b̄‖² on average: about 1 under the prior
         spread = [
-            float(jnp.mean(jnp.sum((a - jnp.mean(a, axis=0)) ** 2, axis=1)))
+            float(jnp.mean(jnp.sum(((a - jnp.mean(a, axis=0)) ** 2).reshape(len(a), -1), axis=1)))
+            / (dimension + 1 if args.affine else 1)
             for a in walk.cascade.atoms
         ]
         # 1 / Σ w²: how many atoms of a level hold its weight (Q with equal weights)
         heavy = [float(1.0 / jnp.sum(level.weights**2)) for level in walk.cascade.levels]
-        rate = float(
-            _stiffness(
-                walk.cascade, walk.lists, found.shares, pace.prior, pace.mobility, pace.spring
+        rate = (
+            0.0
+            if args.affine
+            else float(
+                _stiffness(
+                    walk.cascade, walk.lists, found.shares, pace.prior, pace.mobility, pace.spring
+                )
             )
         )
         row = {"t": t, "nll": nll, "K": [args.atoms] * fitted, "holding": holding, "spread": spread, "heavy": heavy, "unrest": restless, "t_levels": own, "potential": float(potential(walk, pace)), "steps": blocks * args.steps, "settled": settled,
-               "tau": tau, "rate": rate, "h": args.caution / rate, "time": round(time.time() - began, 2)}  # fmt: skip
+               "tau": tau, "rate": rate, "h": args.caution / rate if rate else None, "time": round(time.time() - began, 2)}  # fmt: skip
         with open(out / "log.jsonl", "a") as log:
             log.write(json.dumps(row) + "\n")
         print(f"t {t:9.3g}  -ll/N {nll / args.n + constant:10.3f}  atoms holding data {holding}  spread {' '.join(f'{v:.2f}' for v in spread)}  heavy {' '.join(f'{v:.1f}' for v in heavy)}  "
@@ -483,7 +518,7 @@ summary = {
     "atoms": args.atoms, "truth_K": list(args.ks), "kl": kl, "kl_se": se, "kl_median": float(np.median(difference)),
     "train_nll_fit": float(score(fit, data, sigma2).mean()), "train_nll_truth": float(score(truth, data, sigma2).mean()),
     "seconds": round(elapsed, 1), "tau": tau, "steps": taken, "temperatures": len(temperatures), "precision": "float32",
-    "constants": {"caution": args.caution, "noise": args.noise, "hot": args.hot, "prior": args.prior, "mobility": args.mobility, "spring": args.spring, "sharp": args.sharp, "mass": args.mass, "evidence": args.evidence, "dirichlet": args.dirichlet, "rest": args.rest, "each": args.each, "seen": args.seen, "all_paths": args.all_paths, "centre": args.centre, "noised": args.noised, "floor": args.floor, "release": args.release, "no_scales": args.no_scales, "drawn": args.draw, "settle": args.settle, "most": args.most, "steps": args.steps, "step": args.step, "paths": args.paths},
+    "constants": {"caution": args.caution, "noise": args.noise, "hot": args.hot, "prior": args.prior, "mobility": args.mobility, "spring": args.spring, "sharp": args.sharp, "mass": args.mass, "evidence": args.evidence, "dirichlet": args.dirichlet, "rest": args.rest, "each": args.each, "seen": args.seen, "all_paths": args.all_paths, "centre": args.centre, "affine": args.affine, "noised": args.noised, "floor": args.floor, "release": args.release, "no_scales": args.no_scales, "drawn": args.draw, "settle": args.settle, "most": args.most, "steps": args.steps, "step": args.step, "paths": args.paths},
 }  # fmt: skip
 np.savez(out / "fit.npz", scales=np.asarray(fit.scales), **{f"atoms_{i}": np.asarray(level.atoms) for i, level in enumerate(fit.levels)},
          **{f"weights_{i}": np.asarray(level.weights) for i, level in enumerate(fit.levels)})  # fmt: skip

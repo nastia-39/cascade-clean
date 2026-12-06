@@ -27,6 +27,7 @@ from langevin.dynamics import (  # noqa: E402
     observed,
     path_masses,
     potential,
+    reached,
     rested,
     stepped,
     stiffness,
@@ -740,3 +741,88 @@ def test_the_metric_of_the_data_keeps_the_law_of_the_other_metric():
     np.testing.assert_allclose(there[0], plain[0], atol=0.02)
     np.testing.assert_allclose(there[1], plain[1], atol=0.4)
     np.testing.assert_allclose(there[2], plain[2], rtol=0.05)
+
+
+def affine_scene(depth, room, seed=0):
+    """An affine cascade from the prior with unequal weights, at a ``t`` where the data say
+    something, and data near its endpoints."""
+    drawn = from_prior(jx.key(seed), depth, room, DIMENSION, 0.05, jnp.float64, affine=True)
+    levels = tuple(
+        level.with_weights(jnp.linspace(1.0, 2.0, room) / jnp.sum(jnp.linspace(1.0, 2.0, room)))
+        for level in drawn.levels
+    )
+    cascade = drawn.with_levels(levels)
+    keys = jx.split_key(jx.key(seed + 1), COUNT)
+    data = jax.vmap(cascade.sample)(keys)
+    return cascade, data
+
+
+def test_the_states_of_the_affine_rule_are_those_of_the_cascade():
+    """``reached`` against the cascade's own recursion, path by path."""
+    cascade, _ = affine_scene(3, 3)
+    lists = every(cascade, 2)
+    states = reached(cascade.rule, cascade.scales, cascade.atoms, lists.slots)
+    for place, path in enumerate(lists.slots[0]):
+        own = cascade.states(path)
+        for level in range(4):
+            np.testing.assert_allclose(states[level][0, place], own[level].value, atol=1e-12)
+
+
+def test_the_metric_of_the_data_that_are_there_under_the_affine_rule():
+    """``observed`` against automatic differentiation under the affine rule, three levels deep
+    so that the later levels turn the move of an atom twice."""
+    cascade, data = affine_scene(3, 2)
+    lists = every(cascade, COUNT)
+    logits = tuple(jnp.log(level.weights) for level in cascade.levels)
+
+    def placed(atoms, given):
+        pairs = zip(cascade.levels, atoms, given, strict=True)
+        levels = tuple(
+            level.with_atoms(a).with_weights(jnp.exp(z - jx.logsumexp(z))) for level, a, z in pairs
+        )
+        return cascade.with_levels(levels)
+
+    def squares(atoms, given):
+        def one(datum, a, z):
+            return listed_log_likelihood(placed(a, z), every(cascade, 1), datum[None])[0]
+
+        each = jax.vmap(jax.grad(one, argnums=(1, 2)), in_axes=(0, None, None))(data, atoms, given)
+        return tuple(jnp.sum(part**2, axis=0) for part in each[0]), tuple(
+            jnp.sum(part**2, axis=0) for part in each[1]
+        )
+
+    found = observed(cascade, lists, begun(cascade, lists, data).found.shares, data)
+    over_atoms, over_logits = squares(cascade.atoms, logits)
+    turn_atoms = jax.jacfwd(lambda a: squares(a, logits)[0])(cascade.atoms)
+    turn_logits = jax.jacfwd(lambda z: squares(cascade.atoms, z)[1])(logits)
+    for index in range(3):
+        np.testing.assert_allclose(found[index][0], over_atoms[index], rtol=1e-8, atol=1e-10)
+        np.testing.assert_allclose(found[index][2], over_logits[index], rtol=1e-8)
+        own = jnp.einsum("kijkij->kij", turn_atoms[index][index])
+        np.testing.assert_allclose(found[index][1], own, rtol=1e-7, atol=1e-7)
+        np.testing.assert_allclose(
+            found[index][3], jnp.diagonal(turn_logits[index][index]), rtol=1e-7, atol=1e-9
+        )
+
+
+def test_the_affine_walk_keeps_the_priors():
+    """At a ``t`` so high that the data say nothing, the steps under the affine rule keep the
+    weights uniform on the simplex and every coordinate of ``[b A]`` at the prior's Gaussian."""
+    cascade, data = affine_scene(2, 3)
+    hot = cascade.with_observation(Gaussian(1e9))
+    walk = begun(hot, every(hot, COUNT), data)
+    pace = Pace(caution=0.1, noise=1.0, mass=1.0, dirichlet=1.0, each=True, seen=True)
+
+    def advanced(present, key):
+        after = stepped(present, data, key, pace)
+        weights = jnp.stack([level.weights for level in after.cascade.levels])
+        return after, (weights, jnp.stack(after.cascade.atoms))
+
+    walk = jax.jit(walked, static_argnames="steps")(walk, data, jx.key(3), pace, steps=5000)
+    seen, places = jax.jit(lambda start, keys: jx.scan(advanced, start, keys)[1])(
+        walk, jx.split_key(jx.key(4), 200000)
+    )
+    np.testing.assert_allclose(jnp.mean(seen, axis=0), 1.0 / 3, atol=0.02)
+    np.testing.assert_allclose(jnp.var(seen, axis=0), 2 / (9 * 4), rtol=0.15)
+    np.testing.assert_allclose(jnp.mean(places, axis=0), 0.0, atol=0.04)
+    np.testing.assert_allclose(jnp.var(places, axis=0), 1.0 / DIMENSION / 0.95, rtol=0.12)
