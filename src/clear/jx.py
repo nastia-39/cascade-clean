@@ -37,6 +37,7 @@ __all__ = [
     "epsilon",
     "eye",
     "flatnonzero",
+    "fold_key",
     "grid",
     "jacobian",
     "hessian",
@@ -58,6 +59,7 @@ __all__ = [
     "solve_triangular",
     "sorted_places",
     "split_key",
+    "stop_gradient",
     "top",
     "tiny",
     "tree_add",
@@ -95,6 +97,11 @@ def value_and_grad[P](f: Callable[[P], Scalar]) -> Callable[[P], tuple[Scalar, P
     """``x ↦ (f(x), df(x))`` in one reverse pass.  The partials have the pytree shape of ``x``:
     they are a covector, not yet a gradient."""
     return jax.value_and_grad(f)
+
+
+def stop_gradient[P](x: P) -> P:
+    """``x`` as a constant: no derivative is taken through it."""
+    return jax.lax.stop_gradient(x)
 
 
 def jvp[P, R](f: Callable[[P], R], x: P, dx: P) -> tuple[R, R]:
@@ -143,6 +150,11 @@ def tree_index[T](batch: T, index: int | Array) -> T:
 def tree_map[T](f: Callable[[Array], Array], tree: T) -> T:
     """``f`` applied to every leaf."""
     return jax.tree.map(f, tree)
+
+
+def tree_pair[T](f: Callable[[Array, Array], Array], a: T, b: T) -> T:
+    """``f`` applied to every pair of leaves of two pytrees of one structure."""
+    return jax.tree.map(f, a, b)
 
 
 def tree_put[T](batch: T, index: int | Array, element: T) -> T:
@@ -207,6 +219,12 @@ def asarray(values: object, dtype: DTypeLike = None) -> Array:
 def arange(n: int) -> Array:
     """``0, …, n − 1`` as integers."""
     return jnp.arange(n)
+
+
+def top_k(a: Array, k: int) -> tuple[Array, Array]:
+    """The ``k`` largest entries along the last axis, largest first, and where they are."""
+    values, places = jax.lax.top_k(a, k)
+    return values, places
 
 
 def pad_rows(a: Array, rows: int) -> Array:
@@ -342,6 +360,11 @@ def key(seed: int) -> PRNGKeyArray:
 def split_key(key: PRNGKeyArray, n: int) -> PRNGKeyArray:
     """``jax.random.split``: ``n`` keys with a leading axis."""
     return jax.random.split(key, n)
+
+
+def fold_key(key: PRNGKeyArray, number: int | Array) -> PRNGKeyArray:
+    """``jax.random.fold_in``: the key of ``number`` among those of ``key``."""
+    return jax.random.fold_in(key, number)
 
 
 def normal(key: PRNGKeyArray, shape: Sequence[int], dtype: DTypeLike = None) -> Array:
