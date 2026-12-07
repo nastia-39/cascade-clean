@@ -1,0 +1,741 @@
+"""The Langevin walk (``langevin``): the types, and the closed forms against automatic
+differentiation of the whole sum over paths and the recursion of the model written out.
+Run: python -m pytest langevin/test_langevin.py -q"""
+
+import dataclasses
+import importlib
+from types import SimpleNamespace
+
+import jax
+
+jax.config.update("jax_enable_x64", True)
+
+import equinox as eqx  # noqa: E402
+import jax.numpy as jnp  # noqa: E402
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
+
+from clear import jx  # noqa: E402
+from clear.geometry import Cotangent, Frozen, Point, Tangent  # noqa: E402
+from clear.metric import DiagonalForm, DiagonalMetric, differential, pair  # noqa: E402
+from langevin.annealing import (  # noqa: E402
+    Best,
+    Cooling,
+    Heated,
+    Sampler,
+    Settle,
+    Settling,
+    Stage,
+    annealed,
+)
+from langevin.euclidean import (  # noqa: E402
+    LEAST_LOGIT,
+    AffineMaps,
+    Coordinates,
+    Level,
+    Logits,
+    Shifts,
+)
+from langevin.expectation import Expected, expected  # noqa: E402
+from langevin.index import AtomIdx, LevelIdx, Paths, PerLevel  # noqa: E402
+from langevin.metric import empirical_fisher  # noqa: E402
+from langevin.model import Model  # noqa: E402
+from langevin.objective import Objective, PriorTerms  # noqa: E402
+from langevin.search import Beam, Whole  # noqa: E402
+from langevin.walk import (  # noqa: E402
+    Pace,
+    begun,
+    rested,
+    retracted,
+    stepped,
+    traced,
+    unrest,
+)
+
+DIMENSION, VARIANCE, COUNT = 3, 0.05, 40
+RULES = pytest.mark.parametrize("affine", [False, True])
+
+
+def scattered(key, depth, atoms, affine):
+    """A point with every coordinate of every atom ``N(0, 1/d)`` and equal weights."""
+    still = Coordinates.centred(depth, atoms, DIMENSION, jnp.float64, affine)
+    keys = jx.split_key(key, depth)
+    return Point(
+        Coordinates(
+            tuple(
+                Level(DIMENSION**-0.5 * level.atoms.normal(keys[index]), level.logits)
+                for index, level in enumerate(still.levels)
+            )
+        )
+    )
+
+
+def scene(depth, atoms, affine, seed=0):
+    """A model, a point with scattered atoms and unequal weights, and data drawn from them."""
+    model = Model.geometric(depth, VARIANCE, dtype=jnp.float64)
+    drawn = scattered(jx.key(seed), depth, atoms, affine)
+    uneven = jnp.log(jnp.linspace(1.0, 2.0, atoms) / jnp.sum(jnp.linspace(1.0, 2.0, atoms)))
+    levels = drawn.value.levels.map(lambda level: Level(level.atoms, Logits(uneven)))
+    x = Point(Coordinates(levels))
+    chosen, noise = jx.split_key(jx.key(seed + 1), 2)
+    spread = jnp.broadcast_to(uneven, (COUNT, atoms))
+    paths = Paths(
+        jnp.stack(
+            [jx.categorical_logits(key, spread) for key in jx.split_key(chosen, depth)], axis=-1
+        )
+    )
+    ends = model.reached(x.value, paths).endpoint
+    return model, x, ends + VARIANCE**0.5 * jx.normal(noise, ends.shape, ends.dtype)
+
+
+def written_out(model, x, path):
+    """``x_0, …, x_L`` along one path, by the recursion of CLAUDE.md §1 as it is written."""
+    state, states = np.zeros(DIMENSION), []
+    for index, level in enumerate(x.value.levels):
+        states.append(state)
+        parts = [np.asarray(leaf)[int(path[index])] for leaf in jx.tree_leaves(level.atoms)]
+        move = parts[0] + (parts[1] @ state if len(parts) == 2 else 0.0)
+        state = state + float(model.scales[LevelIdx(index)]) * move
+    return (*states, state)
+
+
+def leaves(tree):
+    return jnp.concatenate([leaf.reshape(-1) for leaf in jx.tree_leaves(tree)])
+
+
+def logits(coordinates):
+    return tuple(level.logits.value for level in coordinates.levels)
+
+
+def exactly(x, model, data, terms):
+    """By automatic differentiation of the whole sum over paths, for every coordinate in the
+    order of ``leaves``: ``F`` and ``dF``; ``Σ_n (∂ log p_n)²`` and its partial in the
+    coordinate, ``Σ_n 2 ∂ log p_n ∂² log p_n``; and with the prior's part written out,
+    ``G`` and its partial (the top of ``langevin.metric``)."""
+    flat, shaped = jx.ravel(x.value)
+    paths = Whole().found(x.value, model, data[:1])
+
+    def log_p(place, datum):
+        return jx.logsumexp(model.log_joint(shaped(place), paths, datum[None])[0])
+
+    def log_prior(place):
+        levels = shaped(place).levels
+        squares = sum(jnp.sum(leaf**2) for level in levels for leaf in jx.tree_leaves(level.atoms))
+        logs = sum(
+            jnp.sum(level.logits.value - jx.logsumexp(level.logits.value)) for level in levels
+        )
+        return -0.5 * terms.prior * DIMENSION * squares + terms.dirichlet * logs
+
+    def potential_at(place):
+        return -jnp.sum(jax.vmap(lambda datum: log_p(place, datum))(data)) - log_prior(place)
+
+    first = jax.vmap(lambda datum: jax.grad(log_p)(flat, datum))(data)
+    second = jax.vmap(lambda datum: jnp.diagonal(jax.hessian(log_p)(flat, datum)))(data)
+    sums, slopes = jnp.sum(first**2, axis=0), jnp.sum(2.0 * first * second, axis=0)
+    firm, lean = [], []
+    for level in x.value.levels:
+        has, room = jnp.exp(level.logits.log_weights()), level.logits.count
+        stiff = jx.tree_map(lambda held: terms.prior * DIMENSION + 0.0 * held, level.atoms)
+        firm.append(Level(stiff, Logits(terms.dirichlet * (1.0 + room * has))))
+        lean.append(Level(level.atoms.zeros(), Logits(terms.dirichlet * room * has * (1 - has))))
+    return SimpleNamespace(
+        flat=flat,
+        shaped=shaped,
+        value=potential_at(flat),
+        differential=jax.grad(potential_at)(flat),
+        sums=sums,
+        slopes=slopes,
+        weight=leaves(Coordinates(tuple(firm))) + sums,
+        slope=leaves(Coordinates(tuple(lean))) + slopes,
+    )
+
+
+# ------------------------------------------------------------------------------- the types
+def test_the_sums_of_the_coordinates_and_of_the_types():
+    """Elements of one space add coordinate by coordinate; a point and a tangent make a
+    point, tangents and covectors each make a vector space, and no other sum is written."""
+    a = Coordinates(
+        (
+            Level(Shifts(jnp.ones((2, 3))), Logits(jnp.zeros(2))),
+            Level(AffineMaps(jnp.ones((4, 3)), jnp.ones((4, 3, 3))), Logits(jnp.ones(4))),
+        )
+    )
+    b = 2.0 * a
+    assert isinstance(a + b, Coordinates) and isinstance(
+        (a + b).levels[LevelIdx(1)].atoms, AffineMaps
+    )
+    np.testing.assert_allclose(leaves(a + b), 3.0 * leaves(a))
+    np.testing.assert_allclose(leaves(b - a), leaves(a))
+    np.testing.assert_allclose(leaves(-a), -leaves(a))
+    np.testing.assert_allclose(leaves(a.zeros()), 0.0)
+    np.testing.assert_allclose(a.dot(b), 2.0 * jnp.sum(leaves(a) ** 2))
+    np.testing.assert_allclose(a.norm2(), jnp.sum(leaves(a) ** 2))
+    drawn = a.normal(jx.key(0))
+    assert isinstance(drawn.levels[LevelIdx(1)].atoms, AffineMaps)
+    assert drawn.levels[LevelIdx(1)].atoms.matrix.shape == (4, 3, 3)
+    assert (a.depth, a.dimension) == (2, 3)
+    there = Point(a) + Tangent(b)
+    assert isinstance(there, Point) and not isinstance(there, Tangent)
+    np.testing.assert_allclose(leaves(there), 3.0 * leaves(a))
+    step = jnp.asarray(0.5) * Tangent(b) - Tangent(a)
+    assert isinstance(step, Tangent)
+    np.testing.assert_allclose(leaves(step), 0.0)
+    assert isinstance(Cotangent(a) + Cotangent(b), Cotangent)
+    np.testing.assert_allclose(pair(Cotangent(a), Tangent(b)), a.dot(b))
+    assert not hasattr(Point(a), "__sub__") and not hasattr(Point(a), "__rmul__")
+    with pytest.raises(TypeError):
+        Tangent(a) + Point(b)  # pyright: ignore[reportOperatorIssue]
+    with pytest.raises(TypeError):
+        Tangent(a) + Cotangent(b)  # pyright: ignore[reportOperatorIssue]
+
+
+def test_the_sizes_of_a_space_are_in_its_elements():
+    """The sizes are read from the arrays and are part of what the element is: elements of
+    spaces of different sizes do not add, and an element of the wrong shape is not made."""
+    shifts = Shifts(jnp.ones((4, 3)))
+    assert (shifts.count, shifts.dimension) == (4, 3)
+    maps = AffineMaps(jnp.ones((4, 3)), jnp.ones((4, 3, 3)))
+    assert (maps.count, maps.dimension) == (4, 3)
+    assert Logits(jnp.ones(4)).count == 4
+    with pytest.raises(ValueError):
+        shifts + Shifts(jnp.ones((1, 3)))
+    with pytest.raises(ValueError):
+        shifts + Shifts(jnp.ones((4, 1)))
+    with pytest.raises((ValueError, TypeError)):
+        Level(shifts, Logits(jnp.ones(4))) + Level(maps, Logits(jnp.ones(4)))
+    with pytest.raises(ValueError):
+        AffineMaps(jnp.ones((4, 3)), jnp.ones((4, 3, 2)))
+    with pytest.raises(ValueError):
+        Shifts(jnp.ones(3))
+    with pytest.raises(ValueError):
+        Level(shifts, Logits(jnp.ones(5)))
+    with pytest.raises(ValueError):
+        Coordinates(
+            (
+                Level(shifts, Logits(jnp.ones(4))),
+                Level(Shifts(jnp.ones((4, 2))), Logits(jnp.ones(4))),
+            )
+        )
+
+
+def test_nothing_can_be_changed_once_made():
+    """No field is set, added or deleted, on the coordinates, the three types, the model or
+    the walk; and an array of NumPy given to an element is copied, so that changing it later
+    changes nothing."""
+    names = "annealing euclidean expectation index metric model objective search walk"
+    for part in (importlib.import_module(f"langevin.{name}") for name in names.split()):
+        for name in part.__all__:
+            held = getattr(part, name)
+            if isinstance(held, type):
+                assert issubclass(held, eqx.Module) and issubclass(held, Frozen), name
+    given = np.ones((2, 3))
+    shifts = Shifts(given)
+    given[0, 0] = 7.0
+    assert float(shifts.value[0, 0]) == 1.0
+    model = Model.geometric(2, VARIANCE)
+    x = Point(Coordinates.centred(2, 3, DIMENSION, affine=True))
+    start = begun(x)
+    level = x.value.levels[LevelIdx(1)]
+    for held, field in (
+        (shifts, "value"),
+        (shifts, "count"),
+        (level, "atoms"),
+        (level.atoms, "matrix"),
+        (level.logits, "value"),
+        (x.value, "levels"),
+        (x, "value"),
+        (Tangent(x.value), "value"),
+        (Cotangent(x.value), "value"),
+        (model, "scales"),
+        (start, "point"),
+        (start.sway, "drift"),
+        (Pace(), "caution"),
+        (PriorTerms(), "prior"),
+        (Objective(), "priors"),
+        (Beam(4, 8), "size"),
+    ):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(held, field, getattr(held, field))
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            delattr(held, field)
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            held.other = 1
+    with pytest.raises(TypeError):
+        shifts.value[0, 0] = 5.0  # pyright: ignore
+    with pytest.raises(TypeError):
+        x.value.levels[LevelIdx(0)] = level  # pyright: ignore
+
+
+# ----------------------------------------------------------------------------- the indices
+def test_what_is_numbered_by_level():
+    """A ``PerLevel`` gives every level its index, the coarsest first or the finest first;
+    the level after the last is none; nothing in it can be set."""
+    held = PerLevel.of(("a", "b", "c"))
+    assert PerLevel.of(held) is held
+    assert len(held) == 3 and tuple(held) == ("a", "b", "c") and held.first == "a"
+    levels = [level for level, _ in held.items()]
+    assert levels == [0, 1, 2]
+    assert [held[level] for level in levels] == ["a", "b", "c"]
+    assert [item for _, item in held.reversed_items()] == ["c", "b", "a"]
+    assert [held.after(level) for level in levels] == ["b", "c", None]
+    assert [held.is_first(level) for level in levels] == [True, False, False]
+    assert tuple(held.map(str.upper)) == ("A", "B", "C")
+    with pytest.raises(TypeError):
+        held[LevelIdx(0)] = "z"  # pyright: ignore
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        held.each = ()  # pyright: ignore
+
+
+def test_paths_are_read_by_level_and_atoms_by_atom():
+    """``paths[level]`` is the atom every path takes on the level, and the atoms read with it
+    are those: ``φ`` of a shift is its ``b`` and of an affine map ``b + A x``."""
+    taken = jnp.asarray([[[0, 2], [1, 0]], [[2, 2], [0, 1]]])
+    paths = Paths(taken)
+    assert paths.shape == (2, 2)
+    last = paths[LevelIdx(1)]
+    assert isinstance(last, AtomIdx) and last.shape == (2, 2)
+    np.testing.assert_array_equal(last.value, taken[..., 1])
+    b = jnp.arange(6.0).reshape(3, 2)
+    np.testing.assert_array_equal(last.take(b), b[taken[..., 1]])
+    states = jnp.ones((2, 2, 2))
+    np.testing.assert_array_equal(Shifts(b).moves(last, states), b[taken[..., 1]])
+    A = jnp.arange(12.0).reshape(3, 2, 2)
+    moved = AffineMaps(b, A).moves(last, states)
+    np.testing.assert_allclose(moved, b[taken[..., 1]] + jnp.sum(A[taken[..., 1]], axis=-1))
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        paths.value = taken  # pyright: ignore
+
+
+def test_the_scales_of_a_model_are_told_apart_by_level():
+    """Given as an array the scales are one for every level; ``finer`` is the sum of the
+    squares of those of the finer levels, none after the last."""
+    model = Model(jnp.asarray([0.5, 0.25, 0.125]), VARIANCE)
+    assert isinstance(model.scales, PerLevel) and len(model.scales) == 3
+    np.testing.assert_allclose(jnp.stack(tuple(model.scales)), [0.5, 0.25, 0.125])
+    np.testing.assert_allclose(
+        jnp.stack(tuple(model.finer())), [0.25**2 + 0.125**2, 0.125**2, 0.0], rtol=1e-12
+    )
+    assert model.at(2.0).scales is model.scales
+
+
+# ------------------------------------------------------------------------------- the model
+def test_a_model_at_another_temperature_keeps_its_scales():
+    model = Model.geometric(3, VARIANCE, dtype=jnp.float64)
+    assert float(model.at(2.0).variance) == 2.0
+    np.testing.assert_allclose(jnp.stack(tuple(model.at(2.0).scales)), [0.5, 0.25, 0.125])
+
+
+@RULES
+def test_a_walk_starts_with_every_atom_at_zero_and_equal_weights(affine):
+    x = Coordinates.centred(3, 400, 5, jnp.float64, affine)
+    kinds = [type(level.atoms) for level in x.levels]
+    assert kinds == ([Shifts, AffineMaps, AffineMaps] if affine else [Shifts] * 3)
+    assert (x.depth, x.dimension) == (3, 5)
+    for level in x.levels:
+        np.testing.assert_allclose(jnp.exp(level.logits.value), 1.0 / 400, rtol=1e-12)
+        for leaf in jx.tree_leaves(level.atoms):
+            assert leaf.dtype == jnp.float64 and not jnp.any(leaf)
+
+
+def test_the_scales_of_the_page():
+    model = Model.geometric(3, VARIANCE, dtype=jnp.float64)
+    np.testing.assert_allclose(jnp.stack(tuple(model.scales)), [0.5, 0.25, 0.125])
+
+
+@RULES
+def test_the_states_along_a_path_are_those_of_the_recursion_written_out(affine):
+    model, x, _ = scene(3, 3, affine)
+    paths = Whole().found(x.value, model, jx.zeros((2, DIMENSION))).value
+    states = model.reached(x.value, Paths(paths))
+    along = (*states.inputs, states.endpoint)
+    assert len(states.inputs) == 3
+    for place, path in enumerate(paths[0]):
+        own = written_out(model, x, path)
+        for step in range(4):
+            np.testing.assert_allclose(along[step][0, place], own[step], atol=1e-12)
+    for level, entered in states.inputs.items():
+        np.testing.assert_array_equal(states.into(level), entered)
+
+
+# ------------------------------------------------------------------------------ the E-step
+@RULES
+def test_the_e_step_finds_the_paths_anew(affine):
+    """With every path the likelihood is the whole sum.  A beam that keeps every prefix finds
+    the heaviest paths, the heaviest first; a narrower one finds distinct paths, with shares
+    that sum to one, and cold it holds almost all of the mass."""
+    model, x, data = scene(3, 3, affine)
+    whole = expected(x, model, data, Whole())
+    assert whole.paths.value.shape == (COUNT, 27, 3)
+    assert whole.paths.shape == (COUNT, 27)
+    paths = np.asarray(whole.paths.value[0])
+    ends = np.stack([written_out(model, x, path)[-1] for path in paths])
+    masses = sum(
+        np.asarray(level.logits.value)[paths[:, index]]
+        for index, level in enumerate(x.value.levels)
+    )
+    gaps = np.sum((np.asarray(data)[:, None, :] - ends) ** 2, axis=-1)
+    scores = masses - gaps / (2 * VARIANCE) - 0.5 * DIMENSION * np.log(2 * np.pi * VARIANCE)
+    exact = np.logaddexp.reduce(scores, axis=1)
+    np.testing.assert_allclose(whole.log_likelihood, exact, rtol=1e-9)
+    found = jax.jit(lambda point: expected(point, model, data, Beam(4, 12)))(x)
+    assert found.paths.value.shape == (COUNT, 4, 3)
+    heaviest = jnp.argsort(-model.log_joint(x.value, whole.paths, data), axis=1)[:, :4]
+    wide = expected(x, model, data, Beam(4, 27))
+    np.testing.assert_array_equal(wide.paths.value, whole.paths.value[0][heaviest])
+    for paths in np.asarray(found.paths.value):
+        assert len({tuple(path) for path in paths}) == 4
+    np.testing.assert_allclose(jnp.sum(found.shares, axis=1), 1.0, rtol=1e-9)
+    assert bool(jnp.all(found.log_likelihood <= whole.log_likelihood + 1e-9))
+    cold = model.at(1e-4)
+    np.testing.assert_allclose(
+        expected(x, cold, data, Beam(4, 12)).log_likelihood,
+        expected(x, cold, data, Whole()).log_likelihood,
+        atol=1e-3,
+    )
+
+
+def test_a_beam_wider_than_the_paths_there_are():
+    """Nine paths and a beam of twelve: the nine are found, each once, and no entry that is
+    not a path; they hold the whole sum."""
+    model, x, data = scene(2, 3, False)
+    found = expected(x, model, data, Beam(12, 12))
+    assert found.paths.value.shape == (COUNT, 9, 2)
+    assert found.shares.shape == (COUNT, 9)
+    for paths in np.asarray(found.paths.value):
+        assert len({tuple(path) for path in paths}) == 9
+    assert bool(jnp.all(jnp.isfinite(jnp.log(found.shares))))
+    whole = expected(x, model, data, Whole())
+    np.testing.assert_allclose(found.log_likelihood, whole.log_likelihood, rtol=1e-10)
+
+
+# --------------------------------------------------------------------------- the objective
+@RULES
+def test_the_differential_of_the_objective_is_that_of_the_listed_likelihood(affine):
+    """At the point the shares were found at, ``dF`` with the shares held is the differential
+    of the potential on the same paths with the shares its own; and with every path the
+    potential is ``F`` written out."""
+    model, x, data = scene(2, 3, affine)
+    terms = PriorTerms(prior=0.7, dirichlet=1.3)
+    found = expected(x, model, data, Beam(4, 8))
+
+    def own(coordinates: Coordinates):
+        scores = model.log_joint(coordinates, found.paths, data)
+        again = Expected(found.paths, found.shares, jx.logsumexp_last(scores))
+        return Objective(terms).potential(Point(coordinates), model, again)
+
+    value, exact = differential(own, x)
+    held = differential(lambda place: Objective(terms)(place, model, found, data), x)[1]
+    np.testing.assert_allclose(leaves(held), leaves(exact), rtol=1e-8, atol=1e-9)
+    np.testing.assert_allclose(Objective(terms).potential(x, model, found), value, rtol=1e-10)
+    whole = expected(x, model, data, Whole())
+    exact = exactly(x, model, data, terms)
+    np.testing.assert_allclose(Objective(terms).potential(x, model, whole), exact.value, rtol=1e-10)
+
+
+# ------------------------------------------------------------------------------ the metric
+@pytest.mark.parametrize("affine,depth", [(False, 2), (True, 2), (True, 3)])
+def test_the_sums_of_the_metric_against_automatic_differentiation(affine, depth):
+    """For every coordinate, ``Σ_n (∂ log p(y_n))²`` and its partial in the coordinate, with
+    the shares each datum's own: three levels deep under the affine rule, so that the later
+    levels turn the move of an atom twice."""
+    model, x, data = scene(depth, 2 if depth == 3 else 3, affine)
+    found = expected(x, model, data, Whole())
+    exact = exactly(x, model, data, PriorTerms())
+    fisher = empirical_fisher(x, model, found, data)
+    seen, turned = fisher.weight, fisher.derivative
+    np.testing.assert_allclose(leaves(seen), exact.sums, rtol=1e-8, atol=1e-12)
+    np.testing.assert_allclose(leaves(turned), exact.slopes, rtol=1e-7, atol=1e-10)
+
+
+@RULES
+def test_forms_add_and_a_positive_one_is_a_metric(affine):
+    """The form of the priors and that of the data are forms of the coordinates of the point,
+    each with its partial; they add coordinate by coordinate, a form does not add to what is
+    not one, and the sum, positive, is a metric.  The form of the data is not: an atom no
+    path of the data takes has none."""
+    model, x, data = scene(2, 3, affine)
+    found = expected(x, model, data, Beam(2, 4))
+    prior, fisher = PriorTerms().form(x), empirical_fisher(x, model, found, data)
+    for form in (prior, fisher):
+        assert type(form) is DiagonalForm
+        assert isinstance(form.weight, Coordinates) and isinstance(form.derivative, Coordinates)
+        assert leaves(form.weight).shape == leaves(x).shape == leaves(form.derivative).shape
+    both = prior + fisher
+    assert type(both) is DiagonalForm
+    np.testing.assert_array_equal(leaves(both.weight), leaves(prior.weight) + leaves(fisher.weight))
+    np.testing.assert_array_equal(
+        leaves(both.derivative), leaves(prior.derivative) + leaves(fisher.derivative)
+    )
+    with pytest.raises(TypeError):
+        prior + Tangent(x.value)  # pyright: ignore
+    assert bool(jnp.all(leaves(fisher.weight) >= 0)) and bool(jnp.all(leaves(prior.weight) > 0))
+    metric = DiagonalMetric.of(both)
+    assert isinstance(metric, DiagonalMetric) and bool(jnp.all(leaves(metric.weight) > 0))
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        metric.weight = both.weight  # pyright: ignore
+
+
+@RULES
+def test_the_metric_takes_covectors_to_tangents_and_back(affine):
+    model, x, data = scene(2, 3, affine)
+    terms = PriorTerms(prior=0.7, dirichlet=1.3)
+    found = expected(x, model, data, Whole())
+    metric = DiagonalMetric.of(terms.form(x) + empirical_fisher(x, model, found, data))
+    fisher = empirical_fisher(x, model, found, data)
+    seen, turned = fisher.weight, fisher.derivative
+    for index, level in enumerate(metric.weight.levels):
+        np.testing.assert_allclose(
+            leaves(level.atoms),
+            0.7 * DIMENSION + leaves(seen.levels[LevelIdx(index)].atoms),
+            rtol=1e-12,
+        )
+        has = jnp.exp(x.value.levels[LevelIdx(index)].logits.value)
+        np.testing.assert_allclose(
+            level.logits.value,
+            1.3 * (1.0 + 3 * has) + seen.levels[LevelIdx(index)].logits.value,
+            rtol=1e-12,
+        )
+        np.testing.assert_allclose(
+            metric.derivative.levels[LevelIdx(index)].logits.value,
+            1.3 * 3 * has * (1.0 - has) + turned.levels[LevelIdx(index)].logits.value,
+            rtol=1e-12,
+        )
+    assert bool(jnp.all(leaves(metric.weight) > 0))
+    xi = differential(lambda place: Objective(terms)(place, model, found, data), x)[1]
+    u = metric.sharp(xi)
+    assert isinstance(u, Tangent)
+    back = metric.flat(u)
+    assert isinstance(back, Cotangent)
+    np.testing.assert_allclose(leaves(back), leaves(xi), rtol=1e-10, atol=1e-12)
+    assert float(pair(back, u)) > 0.0
+    np.testing.assert_allclose(
+        leaves(metric.divergence()),
+        -leaves(metric.derivative) * leaves(metric.cometric()) ** 2,
+        rtol=1e-12,
+    )
+    shaken = jax.vmap(metric.noise)(jx.split_key(jx.key(5), 4000))
+    np.testing.assert_allclose(
+        jnp.var(jax.vmap(leaves)(shaken), axis=0), leaves(metric.cometric()), rtol=0.15
+    )
+    np.testing.assert_allclose(jnp.mean(jax.vmap(leaves)(shaken), axis=0), 0.0, atol=0.05)
+    if affine:  # the A of level 0 is no parameter: it is no coordinate
+        assert isinstance(u.value.levels[LevelIdx(0)].atoms, Shifts)
+        assert leaves(u).shape[0] == 3 * DIMENSION + 3 + 3 * DIMENSION * (DIMENSION + 1) + 3
+
+
+# -------------------------------------------------------------------------------- the walk
+@RULES
+def test_with_every_path_a_step_is_the_step_written_out(affine):
+    """One step without noise, with every path kept: ``x ← R(x − c dF / G)`` with ``dF`` and
+    ``G`` those of automatic differentiation, and the potential is ``F`` at the point."""
+    model, x, data = scene(2, 3, affine)
+    terms, pace = PriorTerms(prior=0.7, dirichlet=1.3), Pace(caution=0.2, noise=0.0)
+    exact = exactly(x, model, data, terms)
+    new, value = stepped(begun(x), model, data, jx.key(0), Objective(terms), pace, Whole())
+    moved = retracted(Point(exact.shaped(exact.flat - 0.2 * exact.differential / exact.weight)))
+    np.testing.assert_allclose(leaves(new.point), leaves(moved), rtol=1e-8, atol=1e-11)
+    np.testing.assert_allclose(value, exact.value, rtol=1e-10)
+    np.testing.assert_allclose(new.time, 0.2, rtol=1e-12)
+    assert float(unrest(new)) == 0.0
+
+
+@RULES
+def test_with_every_path_the_drift_and_the_noise_are_those_written_out(affine):
+    """One step with noise: the drift is ``−c dF / G + ε c ∂(1/G)`` and the variance of the
+    noise of every coordinate ``2 ε c / G``, with ``dF``, ``G`` and its partial those of
+    automatic differentiation."""
+    model, x, data = scene(2, 3, affine)
+    terms, pace = PriorTerms(prior=0.7, dirichlet=1.3), Pace(caution=jnp.asarray(0.2), noise=1.0)
+    exact = exactly(x, model, data, terms)
+    new, _ = stepped(begun(x), model, data, jx.key(0), Objective(terms), pace, Whole())
+    drift = -0.2 * exact.differential / exact.weight - 0.2 * exact.slope / exact.weight**2
+    np.testing.assert_allclose(leaves(new.sway.drift), drift, rtol=1e-7, atol=1e-10)
+    np.testing.assert_allclose(leaves(new.sway.variance), 0.4 / exact.weight, rtol=1e-9)
+    assert float(unrest(new)) > 0.0
+    assert float(unrest(rested(new))) == 0.0
+    assert not np.allclose(leaves(new.point), leaves(x))
+
+
+@RULES
+def test_steps_on_paths_found_anew(affine):
+    """A block of steps with a beam, compiled: the trace is the potential each step was taken
+    from, the logits stay ``log w``, and without noise the potential falls."""
+    model, x, data = scene(3, 3, affine)
+    terms, search = PriorTerms(), Beam(4, 8)
+    run = jax.jit(traced, static_argnames="steps")
+    ended, trace = run(
+        begun(x), model, data, jx.key(0), Objective(terms), Pace(noise=0.0), search, steps=50
+    )
+    first = Objective(terms).potential(x, model, expected(x, model, data, search))
+    np.testing.assert_allclose(trace[0], first, rtol=1e-10)
+    np.testing.assert_allclose(ended.time, 50 * 0.1, rtol=1e-12)
+    assert float(trace[-1]) < float(trace[0])
+    for given in logits(ended.point.value):
+        np.testing.assert_allclose(jx.logsumexp(given), 0.0, atol=1e-10)
+    shaken, _ = run(begun(x), model, data, jx.key(0), Objective(terms), Pace(), search, steps=50)
+    assert bool(jnp.all(jnp.isfinite(leaves(shaken.point))))
+    assert float(unrest(shaken)) > 0.0
+
+
+@RULES
+@pytest.mark.parametrize("noise,dirichlet", [(1.0, 1.0), (0.5, 2.0)])
+def test_the_steps_keep_the_priors(affine, noise, dirichlet):
+    """At a ``t`` so high that the data say nothing the steps keep ``exp(−F / ε)``: the
+    weights of a level ``Dirichlet(α / ε)`` and every coordinate of every atom the prior's
+    Gaussian, of the variance ``ε / d`` over ``1 − c / 2`` for the Euler step."""
+    model, x, data = scene(2, 3, affine)
+    hot, terms, pace = (
+        model.at(1e9),
+        PriorTerms(dirichlet=dirichlet),
+        Pace(caution=0.1, noise=noise),
+    )
+
+    def advanced(present, key):
+        after, _ = stepped(present, hot, data, key, Objective(terms), pace, Whole())
+        return after, after.point
+
+    start, _ = jax.jit(traced, static_argnames="steps")(
+        begun(x), hot, data, jx.key(3), Objective(terms), pace, Whole(), steps=5000
+    )
+    seen = jax.jit(lambda first, keys: jx.scan(advanced, first, keys)[1])(
+        start, jx.split_key(jx.key(4), 200000)
+    )
+    rooms = 3
+    exact = (rooms - 1) / (rooms**2 * (rooms * dirichlet / noise + 1))
+    for level in seen.value.levels:
+        weights = jnp.exp(level.logits.value)
+        np.testing.assert_allclose(jnp.mean(weights, axis=0), 1.0 / rooms, atol=0.02)
+        np.testing.assert_allclose(jnp.var(weights, axis=0), exact, rtol=0.15)
+        for leaf in jx.tree_leaves(level.atoms):
+            np.testing.assert_allclose(jnp.mean(leaf, axis=0), 0.0, atol=0.04)
+            np.testing.assert_allclose(jnp.var(leaf, axis=0), noise / DIMENSION / 0.95, rtol=0.12)
+
+
+def test_the_logits_are_brought_back_to_the_logarithms_of_the_weights():
+    given = jnp.asarray([5.0, 4.0, -500.0])
+    place = Coordinates((Level(Shifts(jnp.ones((3, 2))), Logits(given)),))
+    back = retracted(Point(place)).value.levels[LevelIdx(0)]
+    np.testing.assert_allclose(jnp.exp(back.logits.value[:2]), jax.nn.softmax(given)[:2])
+    assert float(back.logits.value[2]) == LEAST_LOGIT
+    assert isinstance(back.atoms, Shifts)
+    np.testing.assert_array_equal(back.atoms.value, jnp.ones((3, 2)))
+
+
+# ----------------------------------------------------------------------------- a fit
+def sampler_of(noise, steps=5):
+    pace = Pace(caution=jnp.asarray(0.1), noise=jnp.asarray(noise))  # arrays, as a run gives
+    return Sampler(Objective(), pace, Whole(), steps)
+
+
+def test_the_temperatures_of_a_cooling_fall_by_a_fixed_factor_and_end_at_the_cold_one():
+    np.testing.assert_allclose(
+        Cooling(hot=10.0, cold=1.0, step=0.5).temperatures(), [10.0, 5.0, 2.5, 1.25, 1.0]
+    )
+    assert Cooling(hot=0.5, cold=1.0).temperatures() == (1.0,)
+
+
+def test_heated_data_have_noise_of_the_variance_t_less_their_own():
+    data, blur = jnp.ones((4, 2)), jnp.arange(8.0).reshape(4, 2)
+    heated = Heated(data, blur, cold=0.25)
+    np.testing.assert_allclose(heated.at(1.25), data + blur)
+    np.testing.assert_allclose(heated.at(0.25), data)
+    assert Heated(data, None, cold=0.25).at(1.25) is data
+
+
+def test_a_settling_goes_on_until_at_rest_or_out_of_blocks_or_not_a_number():
+    walk = begun(scattered(jx.key(0), 2, 2, False))
+    rule = Settle(fall=1.0, rest=4.0, most=3)
+
+    def after(blocks, potential, fell, restless):
+        return Settling(walk, *(jnp.asarray(v) for v in (blocks, potential, fell, restless)))
+
+    assert bool(Settling.at(walk).unfinished(rule))
+    assert bool(after(1, 5.0, 2.0, 0.0).unfinished(rule))  # still falling
+    assert bool(after(1, 5.0, 0.5, 9.0).unfinished(rule))  # still drifting
+    assert not bool(after(1, 5.0, 0.5, 3.0).unfinished(rule))  # at rest
+    assert not bool(after(3, 5.0, 2.0, 0.0).unfinished(rule))  # out of blocks
+    assert not bool(after(1, jnp.nan, jnp.nan, 0.0).unfinished(rule))
+    assert not bool(after(1, jnp.nan, jnp.nan, 0.0).finite)
+
+
+@RULES
+def test_one_block_of_a_settling_is_a_block_of_the_walk(affine):
+    model, x, data = scene(2, 3, affine)
+    sampler, key = sampler_of(noise=1.0), jx.key(3)
+    settling = sampler.settled(begun(x), model, data, key, Settle(most=1))
+    walk, trace = traced(
+        begun(x), model, data, jx.fold_key(key, 0), sampler.objective, sampler.pace, Whole(), 5
+    )
+    assert int(settling.blocks) == 1
+    np.testing.assert_allclose(leaves(settling.walk.point), leaves(walk.point), rtol=1e-12)
+    np.testing.assert_allclose(settling.potential, jnp.mean(trace), rtol=1e-12)
+    np.testing.assert_allclose(settling.unrest, unrest(walk), rtol=1e-12)
+    assert float(settling.walk.time) == 0.0 and not bool(settling.unfinished(Settle(most=1)))
+
+
+@RULES
+def test_without_noise_a_walk_settles_where_the_potential_no_longer_falls(affine):
+    model, x, data = scene(2, 3, affine)
+    rule = Settle(fall=1e-3, most=400)
+    settling = sampler_of(noise=0.0).settled(begun(x), model, data, jx.key(0), rule)
+    assert bool(settling.settled(rule)) and 1 < int(settling.blocks) < 400
+    assert 0.0 <= float(settling.fell) <= 1e-3 and float(settling.unrest) == 0.0
+
+
+def test_a_cooling_settles_the_walk_at_every_temperature_in_turn():
+    model, x, data = scene(2, 3, False)
+    cooling = Cooling(hot=4.0 * VARIANCE, cold=VARIANCE, step=0.5)
+    blur = jx.normal(jx.key(5), data.shape, data.dtype)
+    stages = list(
+        annealed(
+            sampler_of(noise=1.0),
+            begun(x),
+            model,
+            Heated(data, blur, VARIANCE),
+            cooling,
+            Settle(most=2),
+            jx.key(1),
+        )
+    )
+    assert [stage.temperature for stage in stages] == list(cooling.temperatures())
+    assert [float(stage.model.variance) for stage in stages] == list(cooling.temperatures())
+    assert [stage.taken for stage in stages] == list(
+        np.cumsum([5 * int(stage.settling.blocks) for stage in stages])
+    )
+    assert stages[-1].batch is data or np.array_equal(stages[-1].batch, data)
+    again = sampler_of(noise=1.0).settled(
+        stages[0].settling.walk, stages[1].model, stages[1].batch, jx.split_key(jx.key(1), 3)[1],
+        Settle(most=2),
+    )  # fmt: skip
+    np.testing.assert_allclose(
+        leaves(again.walk.point), leaves(stages[1].settling.walk.point), rtol=1e-9
+    )
+
+
+def test_a_cooling_stops_where_the_potential_is_no_number():
+    model, x, data = scene(2, 3, False)
+    stages = annealed(
+        sampler_of(noise=1.0),
+        begun(x),
+        model,
+        Heated(data.at[0, 0].set(jnp.nan), None, VARIANCE),
+        Cooling(VARIANCE, VARIANCE),
+        Settle(),
+        jx.key(1),
+    )
+    with pytest.raises(FloatingPointError):
+        next(stages)
+
+
+def test_the_best_stage_is_kept_and_the_stages_since_counted():
+    model, x, data = scene(2, 3, False)
+    stage = Stage(1.0, model, data, Settling.at(begun(x)), 0)
+    other = Stage(0.5, model, data, Settling.at(begun(x)), 0)
+    best = Best.none()
+    assert not best.spent(1)
+    best = best.given(stage, 3.0)
+    assert best.stage is stage and best.worse == 0 and not best.spent(1)
+    best = best.given(other, 3.0).given(other, 4.0)
+    assert best.stage is stage and best.score == 3.0 and best.worse == 2
+    assert best.spent(2) and not best.spent(3)
+    assert best.given(other, 2.0).stage is other

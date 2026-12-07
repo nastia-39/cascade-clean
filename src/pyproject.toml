@@ -32,7 +32,19 @@ known-third-party = ["clean"]
 
 # The tests that compare with ``clean`` are not held to strict: that package is not typed.
 [tool.pyright]
-include = ["clear", "langevin/dynamics.py", "tests/test_types.py"]
+include = [
+    "clear",
+    "langevin/euclidean.py",
+    "langevin/index.py",
+    "langevin/model.py",
+    "langevin/expectation.py",
+    "langevin/metric.py",
+    "langevin/objective.py",
+    "langevin/walk.py",
+    "langevin/annealing.py",
+    "langevin/search.py",
+    "tests/test_types.py",
+]
 extraPaths = ["."]
 typeCheckingMode = "strict"
 # An ignore that suppresses nothing is an error: the negative tests of tests/test_types.py rely

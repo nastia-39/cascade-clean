@@ -16,6 +16,13 @@ has the pytree shape ``P`` of its point and ``moved(x, u)`` is ``x + u``.
 
 ``Flat`` is ``g(u, v) = ⟨u, v⟩``, where the partials are the gradient.  ``c * metric`` is the
 metric scaled.  The metrics that come from the model are in ``clear.information``.
+
+**At one point, diagonal.**  A ``DiagonalForm`` is a symmetric bilinear form on the tangents
+at one point that is diagonal in the coordinates, ``g(u, v) = Σ_i G_i u_i v_i``, held with the
+partial of every ``G_i`` in its own coordinate; two of them add.  A ``DiagonalMetric`` is one
+that is positive, which is what lets it be inverted: ``sharp``, the inverse ``cometric``, the
+``divergence`` of the inverse and ``noise`` of that covariance.  ``Derivatives`` holds the
+first and second partials of a function in every coordinate.
 """
 
 from __future__ import annotations
@@ -24,14 +31,19 @@ from abc import abstractmethod
 from collections.abc import Callable
 
 import equinox as eqx
+import jax.numpy as jnp
 from jax import Array
+from jaxtyping import PRNGKeyArray
 
 from . import jx
-from .geometry import Cotangent, Point, Tangent
+from .geometry import Cotangent, Frozen, Point, Tangent
 from .jx import Scalar
 from .linear import conjugate_solved
 
 __all__ = [
+    "Derivatives",
+    "DiagonalForm",
+    "DiagonalMetric",
     "Flat",
     "Metric",
     "Scaled",
@@ -174,3 +186,69 @@ class Scaled[P](Metric[P]):
 
     def flat(self, x: Point[P], u: Tangent[P]) -> Cotangent[P]:
         return Cotangent(jx.tree_scale(self.factor, self.metric.flat(x, u).value))
+
+
+# ------------------------------------------------------------- at one point, diagonal
+class Derivatives(Frozen):
+    """The first and second partials of a function in every one of some coordinates."""
+
+    first: Array
+    """``∂f / ∂θ_i``."""
+    second: Array
+    """``∂²f / ∂θ_i²``, in the same coordinate twice."""
+
+
+class DiagonalForm[P](Frozen):
+    """A symmetric bilinear form on the tangents at one point, diagonal in the coordinates:
+    ``g(u, v) = Σ_i G_i u_i v_i`` with ``G_i ≥ 0``, and how it changes at the point."""
+
+    weight: P
+    """``G_i`` for every coordinate."""
+    derivative: P
+    """``∂G_i / ∂θ_i`` for every coordinate: the partial of its ``G`` in itself."""
+
+    def __add__(self, other: DiagonalForm[P]) -> DiagonalForm[P]:
+        """The sum of the two forms, ``(g + g')(u, v) = g(u, v) + g'(u, v)``."""
+        if not isinstance(other, DiagonalForm):  # pyright: ignore[reportUnnecessaryIsInstance]
+            return NotImplemented
+        return DiagonalForm(
+            jx.tree_add(self.weight, other.weight), jx.tree_add(self.derivative, other.derivative)
+        )
+
+
+class DiagonalMetric[P](DiagonalForm[P]):
+    """A diagonal form with every ``G_i > 0``: a metric at the point, which has an inverse."""
+
+    @classmethod
+    def of(cls, form: DiagonalForm[P]) -> DiagonalMetric[P]:
+        """``form`` as a metric; it is to be positive in every coordinate."""
+        return cls(form.weight, form.derivative)
+
+    def flat(self, u: Tangent[P]) -> Cotangent[P]:
+        """``g(u, ·)``: ``G u``."""
+        return Cotangent(jx.tree_pair(lambda held, value: held * value, self.weight, u.value))
+
+    def sharp(self, xi: Cotangent[P]) -> Tangent[P]:
+        """``ξ^#`` with ``g(ξ^#, v) = ⟨ξ, v⟩``: ``ξ / G``."""
+        return Tangent(jx.tree_pair(lambda held, value: value / held, self.weight, xi.value))
+
+    def cometric(self) -> P:
+        """The diagonal of ``G⁻¹``: the form the metric gives the covectors, and the variance
+        ``noise`` gives every coordinate."""
+        return jx.tree_map(lambda held: 1.0 / held, self.weight)
+
+    def divergence(self) -> Tangent[P]:
+        """``div G⁻¹``: for every coordinate the partial of ``1 / G`` in itself,
+        ``−∂G / G²``.  What the drift of a diffusion with the covariance ``G⁻¹`` needs beside
+        ``−(dF)^#`` to keep ``exp(−F)``."""
+        return Tangent(
+            jx.tree_pair(lambda held, turned: -turned / held**2, self.weight, self.derivative)
+        )
+
+    def noise(self, key: PRNGKeyArray) -> Tangent[P]:
+        """A tangent drawn with the covariance ``G⁻¹``: ``ξ / √G``, ``ξ`` standard normal."""
+        flat, shaped = jx.ravel(self.weight)
+        standard = shaped(jx.normal(key, flat.shape, flat.dtype))
+        return Tangent(
+            jx.tree_pair(lambda held, drawn: drawn / jnp.sqrt(held), self.weight, standard)
+        )

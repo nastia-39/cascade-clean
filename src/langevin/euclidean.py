@@ -17,7 +17,7 @@ point, of a tangent and of a covector, which are told apart by ``clear.geometry`
 The atoms are also the rule: ``φ(x; b) = b`` for a shift and ``φ(x; b, A) = b + A x`` for an
 affine map (``moves``), in ``x_{l+1} = x_l + s_l φ(x_l; θ)`` (CLAUDE.md §1).  Whatever
 else depends on the rule is asked of the atoms too: what the prior gives ``φ`` at a state
-(``spread``), and the two places where the sums of the metric (``langevin.refactor``) differ,
+(``spread``), and the two places where the sums of the metric (``langevin.metric``) differ,
 which coordinates an atom has (``gathered``) and what its level does to a move of the state
 (``backed``).
 """
@@ -35,13 +35,27 @@ from jaxtyping import PRNGKeyArray
 from clear import jx
 from clear.geometry import Frozen
 from clear.jx import Scalar
+from clear.metric import Derivatives, DiagonalForm
 from langevin.index import AtomIdx, PerLevel
 
-__all__ = ["AffineMaps", "Atoms", "Coordinates", "Euclidean", "Level", "Logits", "Shifts"]
+__all__ = [
+    "LEAST_LOGIT",
+    "AffineMaps",
+    "Atoms",
+    "Coordinates",
+    "Euclidean",
+    "Level",
+    "Logits",
+    "Shifts",
+]
 
-type Gather = Callable[[Array, Array], tuple[Array, Array]]
-"""From ``g`` and ``h`` of every path ``(B, S, …)`` for the coordinates ``…`` of the atom the
-path takes, a sum over the data and its partial, each ``(Q, …)``."""
+LEAST_LOGIT = -80.0
+"""No logit is left below this: ``exp(−80) ≈ 2·10⁻³⁵`` is a float32 that is not subnormal, so a
+weight is never zero and its logarithm never ``−inf``."""
+
+type Gather = Callable[[Derivatives], DiagonalForm[Array]]
+"""From the partials of every path ``(B, S, …)`` in the coordinates ``…`` of the atom the path
+takes, the form of those coordinates for every atom of the level, ``(Q, …)``."""
 
 
 class Euclidean(Frozen):
@@ -113,13 +127,11 @@ class Shifts(Euclidean):
         states ``(…, d)``: that of ``b``, ``1/d``."""
         return jx.ones(states.shape[:-1], states.dtype) / self.dimension
 
-    def gathered(
-        self, first: Array, second: Array, inputs: Array, gather: Gather
-    ) -> tuple[Shifts, Shifts]:
-        """``gather`` of every coordinate of the atoms.  ``first`` and ``second``,
-        ``(B, S, d)``, are ``g`` and ``h`` of every path in the ``b`` of the atom it takes."""
-        square, slope = gather(first, second)
-        return Shifts(square), Shifts(slope)
+    def gathered(self, along: Derivatives, inputs: Array, gather: Gather) -> DiagonalForm[Shifts]:
+        """``gather`` of every coordinate of the atoms.  ``along``, ``(B, S, d)``, holds the
+        partials of every path in the ``b`` of the atom it takes."""
+        form = gather(along)
+        return DiagonalForm(Shifts(form.weight), Shifts(form.derivative))
 
     def backed(
         self, slots: AtomIdx, scale: Array, pulled: Array, carried: Array | None
@@ -164,18 +176,22 @@ class AffineMaps(Euclidean):
         return (1.0 + jnp.sum(states**2, axis=-1)) / self.dimension
 
     def gathered(
-        self, first: Array, second: Array, inputs: Array, gather: Gather
-    ) -> tuple[AffineMaps, AffineMaps]:
-        """``gather`` of every coordinate of the atoms.  ``first`` and ``second``,
-        ``(B, S, d)``, are ``g`` and ``h`` of every path in the ``b`` of the atom it takes;
-        in its ``A_{ij}`` they are those times ``x_j`` and ``x_j²``, ``x`` the input state
-        ``inputs`` ``(B, S, d)``."""
-        of_offset = gather(first, second)
+        self, along: Derivatives, inputs: Array, gather: Gather
+    ) -> DiagonalForm[AffineMaps]:
+        """``gather`` of every coordinate of the atoms.  ``along``, ``(B, S, d)``, holds the
+        partials of every path in the ``b`` of the atom it takes; in its ``A_{ij}`` they are
+        those times ``x_j`` and ``x_j²``, ``x`` the input state ``inputs`` ``(B, S, d)``."""
+        of_offset = gather(along)
         of_matrix = gather(
-            first[..., :, None] * inputs[..., None, :],
-            second[..., :, None] * inputs[..., None, :] ** 2,
+            Derivatives(
+                along.first[..., :, None] * inputs[..., None, :],
+                along.second[..., :, None] * inputs[..., None, :] ** 2,
+            )
         )
-        return AffineMaps(of_offset[0], of_matrix[0]), AffineMaps(of_offset[1], of_matrix[1])
+        return DiagonalForm(
+            AffineMaps(of_offset.weight, of_matrix.weight),
+            AffineMaps(of_offset.derivative, of_matrix.derivative),
+        )
 
     def backed(
         self, slots: AtomIdx, scale: Array, pulled: Array, carried: Array | None
@@ -238,6 +254,32 @@ class Coordinates(Euclidean):
         if len({level.atoms.dimension for level in self.levels}) != 1:
             raise ValueError("the atoms of every level move states of one dimension")
 
+    @classmethod
+    def centred(
+        cls,
+        depth: int,
+        atoms: int,
+        dimension: int,
+        dtype: jx.DTypeLike = None,
+        affine: bool = False,
+    ) -> Coordinates:
+        """Where a walk starts: ``atoms`` atoms on each of ``depth`` levels, every one at 0,
+        with equal weights.  ``affine``: affine maps past level 0."""
+        shifts = Shifts(jx.zeros((atoms, dimension), dtype))
+        maps = AffineMaps(shifts.value, jx.zeros((atoms, dimension, dimension), dtype))
+        even = Logits(jx.zeros((atoms,), dtype) - jnp.log(jx.asarray(atoms, dtype)))
+        return cls(
+            tuple(Level(maps if affine and index > 0 else shifts, even) for index in range(depth))
+        )
+
+    @staticmethod
+    def form(forms: PerLevel[DiagonalForm[Level]]) -> DiagonalForm[Coordinates]:
+        """The form of the coordinates whose part in every level is that of ``forms``."""
+        return DiagonalForm(
+            Coordinates(forms.map(lambda form: form.weight)),
+            Coordinates(forms.map(lambda form: form.derivative)),
+        )
+
     def log_weights(self) -> PerLevel[Array]:
         """``log w`` of every level."""
         return self.levels.map(lambda level: level.logits.log_weights())
@@ -251,8 +293,3 @@ class Coordinates(Euclidean):
     def dimension(self) -> int:
         """``d``: the dimension of a state."""
         return self.levels.first.atoms.dimension
-
-    @property
-    def translated(self) -> bool:
-        """Every level is of shifts: the translation rule."""
-        return all(isinstance(level.atoms, Shifts) for level in self.levels)

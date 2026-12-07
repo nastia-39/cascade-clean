@@ -37,6 +37,7 @@ __all__ = [
     "epsilon",
     "eye",
     "flatnonzero",
+    "fold_key",
     "grid",
     "jacobian",
     "hessian",
@@ -359,6 +360,11 @@ def key(seed: int) -> PRNGKeyArray:
 def split_key(key: PRNGKeyArray, n: int) -> PRNGKeyArray:
     """``jax.random.split``: ``n`` keys with a leading axis."""
     return jax.random.split(key, n)
+
+
+def fold_key(key: PRNGKeyArray, number: int | Array) -> PRNGKeyArray:
+    """``jax.random.fold_in``: the key of ``number`` among those of ``key``."""
+    return jax.random.fold_in(key, number)
 
 
 def normal(key: PRNGKeyArray, shape: Sequence[int], dtype: DTypeLike = None) -> Array:
