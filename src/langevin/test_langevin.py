@@ -640,6 +640,7 @@ def test_heated_data_have_noise_of_the_variance_t_less_their_own():
     np.testing.assert_allclose(heated.at(1.25), data + blur)
     np.testing.assert_allclose(heated.at(0.25), data)
     assert Heated(data, None, cold=0.25).at(1.25) is data
+    np.testing.assert_allclose(Heated(data, blur, cold=0.0).at(4.0), data + 2.0 * blur)
 
 
 def test_a_settling_goes_on_until_at_rest_or_out_of_blocks_or_not_a_number():

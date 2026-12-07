@@ -152,7 +152,8 @@ class Heated(Frozen):
     """``(N, d)``, a standard normal draw per datum; ``None``: the data are seen as they are
     at every temperature."""
     cold: float
-    """``σ²``: the variance of the noise the data already have."""
+    """``σ²``: the variance of the noise the data already have.  0 where it is not known: the
+    noise added at ``t`` then has the variance ``t``."""
 
     def at(self, temperature: float) -> Array:
         """``data + √(t − σ²) · blur``."""

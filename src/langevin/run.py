@@ -140,6 +140,11 @@ ap.add_argument(
     action="store_true",
     help="the walk at t sees the data with Gaussian noise of variance t − σ² added (one draw per datum, kept for the whole run and scaled with t): the data pass through the same heat flow as the kernel",
 )
+ap.add_argument(
+    "--sigma-unknown",
+    action="store_true",
+    help="with --noised: the noise added at t has the variance t, not t − σ²: the data the walk sees do not use σ (they then have noise of the variance σ² + t, which the kernel of variance t does not match)",
+)
 ap.add_argument("--out", default="../runs/langevin_latest")
 ap.add_argument("--db", metavar="NAME", help="record the run in the runs database under this name")
 ap.add_argument("--experiment", help="with --db: the experiment (slug) the run is added to")
@@ -275,7 +280,7 @@ if args.db:
     extra = {"seed": args.seed, "scales": [float(v) for v in scales], "eval_n": int(held.shape[0]),
              "metric": "langevin", "paths": args.paths, "slots": args.atoms, "langevin_dirichlet": args.dirichlet, "langevin_rest": args.rest, "langevin_all_paths": args.all_paths,
              "truth_weights": "equal" if args.equal_weights else "simplex", "langevin_caution": args.caution, "langevin_hot": args.hot, "langevin_noise": args.noise,
-             "langevin_prior": args.prior, "fit_levels": fitted, "walk_seed": args.seed if args.walk_seed is None else args.walk_seed, "fit_scales": "none" if args.no_scales else "2^-l", "langevin_affine": args.affine, "langevin_noised": args.noised, "langevin_paths": "all" if args.all_paths else "found anew", "langevin_settle": args.settle, "langevin_most": args.most, "langevin_steps": args.steps, "cooling_step": args.step,
+             "langevin_prior": args.prior, "fit_levels": fitted, "walk_seed": args.seed if args.walk_seed is None else args.walk_seed, "fit_scales": "none" if args.no_scales else "2^-l", "langevin_affine": args.affine, "langevin_noised": args.noised, "langevin_sigma_unknown": args.sigma_unknown, "langevin_paths": "all" if args.all_paths else "found anew", "langevin_settle": args.settle, "langevin_most": args.most, "langevin_steps": args.steps, "cooling_step": args.step,
              "held_out_paths": args.paths, "langevin_width": args.width or 2 * args.paths}  # fmt: skip
     target: dict[float, float] = {}
 
@@ -393,7 +398,7 @@ try:
         sampler,
         begun(Point(Coordinates.centred(fitted, args.atoms, dimension, real, args.affine))),
         Model.geometric(fitted, at(hot), 1.0 if args.no_scales else 0.5, real),
-        Heated(data, blur, sigma2),
+        Heated(data, blur, 0.0 if args.sigma_unknown else sigma2),
         cooling,
         rule,
         jax.random.key(args.seed if args.walk_seed is None else args.walk_seed),
@@ -427,7 +432,7 @@ summary = {
     "atoms": args.atoms, "truth_K": list(args.ks), "kl": kl, "kl_se": se, "kl_median": float(np.median(difference)),
     "scored_at": ended, "train_nll_fit": float(score(fit, model, data, ended).mean()), "train_nll_truth": float(score(truth, truth_model, data, ended).mean()),
     "seconds": round(elapsed, 1), "tau": tau, "steps": taken, "temperatures": len(cooling.temperatures()), "precision": "float32",
-    "constants": {"caution": args.caution, "noise": args.noise, "hot": args.hot, "prior": args.prior, "dirichlet": args.dirichlet, "rest": args.rest, "all_paths": args.all_paths, "affine": args.affine, "noised": args.noised, "no_scales": args.no_scales, "settle": args.settle, "most": args.most, "steps": args.steps, "step": args.step, "paths": args.paths},
+    "constants": {"caution": args.caution, "noise": args.noise, "hot": args.hot, "prior": args.prior, "dirichlet": args.dirichlet, "rest": args.rest, "all_paths": args.all_paths, "affine": args.affine, "noised": args.noised, "sigma_unknown": args.sigma_unknown, "no_scales": args.no_scales, "settle": args.settle, "most": args.most, "steps": args.steps, "step": args.step, "paths": args.paths},
 }  # fmt: skip
 
 
