@@ -151,6 +151,11 @@ def tree_map[T](f: Callable[[Array], Array], tree: T) -> T:
     return jax.tree.map(f, tree)
 
 
+def tree_pair[T](f: Callable[[Array, Array], Array], a: T, b: T) -> T:
+    """``f`` applied to every pair of leaves of two pytrees of one structure."""
+    return jax.tree.map(f, a, b)
+
+
 def tree_put[T](batch: T, index: int | Array, element: T) -> T:
     """A batched pytree with one element replaced: ``element`` at ``index`` on the leading
     axis of every leaf."""

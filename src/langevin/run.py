@@ -34,22 +34,24 @@ import numpy as np
 from clean.scene import draw_shift
 
 from clear.cascade import Cascade
+from clear.geometry import Point
 from clear.lists import listed_log_likelihood, updated
 from clear.measure import AtomicMeasure
 from clear.observation import Gaussian
 from clear.rule import Affine, Translation
-from langevin.dynamics import (
+from langevin.dynamics import sought
+from langevin.euclidean import Coordinates, Level
+from langevin.refactor import (
+    Beam,
     Pace,
+    Terms,
+    Whole,
+    as_cascade,
     begun,
-    chains,
-    cooled,
-    every,
+    expected,
     from_prior,
     potential,
     rested,
-    sought,
-    stiffness,
-    tiered,
     traced,
     unrest,
 )
@@ -66,6 +68,12 @@ ap.add_argument("--d", type=int, default=50)
 ap.add_argument("--n", type=int, default=2000)
 ap.add_argument("--sigma", type=float, required=True)
 ap.add_argument("--paths", type=int, default=16, help="S: paths listed per datum")
+ap.add_argument(
+    "--width",
+    type=int,
+    default=0,
+    help="W: the prefixes kept per datum at every level when its paths are found anew before each step (0: twice --paths)",
+)
 ap.add_argument("--steps", type=int, default=200, help="Euler steps in a block")
 ap.add_argument(
     "--settle",
@@ -78,7 +86,7 @@ ap.add_argument(
     "--walk-seed",
     type=int,
     default=None,
-    help="the seed of the start and of the noise of the dynamics, and of the paths drawn (default: --seed, which draws the scene)",
+    help="the seed of the start and of the noise of the dynamics (default: --seed, which draws the scene)",
 )
 ap.add_argument(
     "--levels",
@@ -92,60 +100,15 @@ ap.add_argument(
     help="the fit has no scales: an atom is its shift of the state, x_l = x_{l-1} + b, and every level moves alike (the truth keeps s_l = 2^-l)",
 )
 ap.add_argument(
-    "--mobility",
-    type=float,
-    default=Pace().mobility,
-    help="m: the atoms of level l move with the mobility m^l / d, drift and noise alike (1: the same on every level)",
-)
-ap.add_argument(
-    "--draw",
-    action="store_true",
-    help="draw each datum's paths from its posterior before every step (a Gibbs sweep), with equal shares; default: keep its heaviest paths",
-)
-ap.add_argument(
-    "--spring",
-    type=float,
-    default=Pace().spring,
-    help="λ: the potential gains λ Σ_l v_l⁴, v_l the spread of the atoms of level l about their mean (0: none)",
-)
-ap.add_argument(
-    "--sharp",
-    type=float,
-    default=Pace().sharp,
-    help="κ: the potential gains the charge of the evidence for each distinct position of a level, positions told apart at the width w² = t / κ (0: none)",
-)
-ap.add_argument(
-    "--mass",
-    type=float,
-    default=Pace().mass,
-    help="ρ: the mobility of the logits z of the weights, w = softmax(z): with every step z ← z − (ρ c / G) ∂F/∂z + √(2 ε ρ c / G) ξ, G = N + α Q (0: the weights stay at 1/Q)",
-)
-ap.add_argument(
-    "--evidence",
-    type=float,
-    default=Pace().evidence,
-    help="η: the potential gains η times the charge of the evidence for the weight each atom holds, (d/2) log(1 + N w s_l² / (t d)); it moves the weights alone, so it needs --mass (0: none)",
-)
-ap.add_argument(
     "--dirichlet",
     type=float,
-    default=Pace().dirichlet,
+    default=Terms().dirichlet,
     help="α: the potential gains the prior of the weights, −α Σ log w(z); at 1 uniform on the simplex, and with --noise 1 the walk samples the posterior of the atoms and the weights (0: the improper Π 1/w)",
 )
 ap.add_argument(
     "--all-paths",
     action="store_true",
-    help="keep every path of the cascade for each datum, Q^L of them, each with its responsibility: the gradient is that of the whole sum over paths and nothing is drawn (not with --draw)",
-)
-ap.add_argument(
-    "--each",
-    action="store_true",
-    help="every atom and every logit moves at its own curvature, that of the weight it holds, with the matching noise and correction (needs --prior > 0 and --dirichlet > 0; not with --floor)",
-)
-ap.add_argument(
-    "--seen",
-    action="store_true",
-    help="with --each: the curvature of each coordinate is the sum over the data of the squares of their gradients, with its correction (for paths kept: --all-paths)",
+    help="keep every path of the cascade for each datum, Q^L of them, each with its responsibility: the gradient is that of the whole sum over paths (not with --draw)",
 )
 ap.add_argument(
     "--stop",
@@ -161,21 +124,9 @@ ap.add_argument(
     help="t is lowered only when, over the last block, no coordinate (of an atom or a logit) was moved by the drift by more than this many standard deviations of what the noise gave it (langevin.dynamics.unrest; without noise it is 0)",
 )
 ap.add_argument(
-    "--floor",
-    type=float,
-    default=0.0,
-    help="c: level l is held at t_l = max(t, c s_{l+1}²), the last level at t (0: every level at t)",
-)
-ap.add_argument(
-    "--release",
-    type=float,
-    default=8.0,
-    help="the levels are all brought to t once t < c s_L² / this",
-)
-ap.add_argument(
     "--prior",
     type=float,
-    default=Pace().prior,
+    default=Terms().prior,
     help="γ: the weight of the Gaussian prior of the atoms in the potential (0: none)",
 )
 ap.add_argument("--caution", type=float, default=Pace().caution, help="c: the step is c / Λ")
@@ -196,7 +147,7 @@ ap.add_argument("--seed", type=int, default=0)
 ap.add_argument(
     "--affine",
     action="store_true",
-    help="the affine rule: an atom is (logit, b, A) and a state moves by x ← x + s_l (b + A x); truth and start from the prior, every coordinate of b and A N(0, 1/d) (with --equal-weights, --each and --seen)",
+    help="the affine rule: an atom is (logit, b, A) and a state moves by x ← x + s_l (b + A x); truth and start from the prior, every coordinate of b and A N(0, 1/d) (with --equal-weights)",
 )
 ap.add_argument(
     "--noised",
@@ -249,8 +200,8 @@ def equal_scene(count: int, held_count: int):
     return atoms, shares, sample(count), sample(held_count)
 
 
-if args.affine and not (args.equal_weights and args.each and args.seen):
-    raise SystemExit("--affine goes with --equal-weights, --each and --seen")
+if args.affine and not args.equal_weights:
+    raise SystemExit("--affine goes with --equal-weights")
 if args.equal_weights:
     thetas, weights, y, held = equal_scene(args.n, max(args.n // 4, 200))
 else:
@@ -330,12 +281,12 @@ if args.db:
     }
     for i, (th, w) in enumerate(zip(thetas, weights, strict=True)):
         drawn[f"weights_{i}"], drawn[f"atoms_{i}"] = w, flat(th) if args.affine else th[:, :, 0]
-    # ``metric``, ``paths``, ``slots``, ``fixed_weights``: the dashboard's own words for a method
+    # ``metric``, ``paths``, ``slots``: the dashboard's own words for a method
     extra = {"seed": args.seed, "scales": [float(v) for v in scales], "eval_n": int(held.shape[0]),
-             "metric": "langevin", "paths": args.paths, "slots": args.atoms, "fixed_weights": args.mass == 0, "langevin_mass": args.mass, "langevin_evidence": args.evidence, "langevin_dirichlet": args.dirichlet, "langevin_rest": args.rest, "langevin_each": args.each, "langevin_seen": args.seen, "langevin_all_paths": args.all_paths,
+             "metric": "langevin", "paths": args.paths, "slots": args.atoms, "langevin_dirichlet": args.dirichlet, "langevin_rest": args.rest, "langevin_all_paths": args.all_paths,
              "truth_weights": "equal" if args.equal_weights else "simplex", "langevin_caution": args.caution, "langevin_hot": args.hot, "langevin_noise": args.noise,
-             "langevin_prior": args.prior, "langevin_mobility": args.mobility, "fit_levels": fitted, "walk_seed": args.seed if args.walk_seed is None else args.walk_seed, "langevin_spring": args.spring, "langevin_sharp": args.sharp, "langevin_floor": args.floor, "langevin_release": args.release, "fit_scales": "none" if args.no_scales else "2^-l", "langevin_centre": args.centre, "langevin_affine": args.affine, "langevin_noised": args.noised, "langevin_paths": "drawn" if args.draw else "heaviest", "langevin_settle": args.settle, "langevin_most": args.most, "langevin_steps": args.steps, "cooling_step": args.step,
-             "held_out_paths": args.paths}  # fmt: skip
+             "langevin_prior": args.prior, "fit_levels": fitted, "walk_seed": args.seed if args.walk_seed is None else args.walk_seed, "fit_scales": "none" if args.no_scales else "2^-l", "langevin_centre": args.centre, "langevin_affine": args.affine, "langevin_noised": args.noised, "langevin_paths": "all" if args.all_paths else "found anew", "langevin_settle": args.settle, "langevin_most": args.most, "langevin_steps": args.steps, "cooling_step": args.step,
+             "held_out_paths": args.paths, "langevin_width": args.width or 2 * args.paths}  # fmt: skip
     target: dict[float, float] = {}
 
     def held_score(state, t: float) -> tuple[float, float]:
@@ -372,7 +323,6 @@ if args.db:
     spec = {
         "priors": [
             *([{"Gaussian": {"variance": 1.0 / dimension}}] if args.prior > 0 else []),
-            *([{"equal weights": {}}] if args.mass == 0 else []),
             {"Langevin": {"noise": args.noise}},
         ]
     }
@@ -396,27 +346,24 @@ hot = args.hot * float(np.linalg.svd(centred, compute_uv=False)[0] ** 2 / args.n
 drop = args.step * math.log(4.0)
 count = max(0, math.ceil(math.log(hot / sigma2) / drop))
 temperatures = [hot * math.exp(-drop * index) for index in range(count)] + [sigma2]
-pace = Pace(
-    at(args.caution),
-    at(args.prior),
-    at(args.noise),
-    at(args.mobility),
-    args.draw,
-    at(args.spring),
-    at(args.sharp),
-    at(args.mass),
-    at(args.evidence),
-    at(args.dirichlet),
-    args.each,
-    args.seen,
+terms = Terms(
+    prior=at(args.prior),
+    dirichlet=at(args.dirichlet),
 )
+pace = Pace(caution=at(args.caution), noise=at(args.noise))
+width = args.width or 2 * args.paths
+search = Whole() if args.all_paths else Beam(args.paths, width)
 print(f"N {args.n} d {dimension} scales {scales.tolist()} sigma {args.sigma} truth K {args.ks}; "
       f"fit {args.atoms} atoms a level, {args.paths} paths a datum; {len(temperatures)} temperatures "
       f"from {hot:.3g}, blocks of {args.steps} steps until the potential falls by <= {args.settle} (at most {args.most}), "
-      f"c = {args.caution}, noise {args.noise}, prior weight {args.prior}, weights {'held' if args.mass == 0 else f'moved at {args.mass}'}, evidence {args.evidence}, prior of the weights {args.dirichlet}, paths {'drawn' if args.draw else 'kept as the heaviest'}", flush=True)  # fmt: skip
+      f"c = {args.caution}, noise {args.noise}, prior weight {args.prior}, prior of the weights {args.dirichlet}, paths {'all' if args.all_paths else f'found anew each step, {width} prefixes kept'}", flush=True)  # fmt: skip
 
-_traced = jax.jit(lambda walk, key, points: traced(walk, points, key, pace, args.steps))
-_cooled = jax.jit(lambda walk, variance, points: cooled(walk, variance, points))
+_traced = jax.jit(
+    lambda walk, model, key, points: traced(
+        walk, model, points, key, terms, pace, search, args.steps
+    )
+)
+_expected = jax.jit(lambda point, model, points: expected(point, model, points, search))
 # one standard normal draw per datum: at t the walk sees data + √(t − σ²) · draw
 blur = jax.random.normal(jax.random.key(args.seed + 7), data.shape, real) if args.noised else None
 
@@ -426,16 +373,10 @@ def seen(t: float) -> jax.Array:
     return data if blur is None else data + math.sqrt(max(t - sigma2, 0.0)) * blur
 
 
-floors = [args.floor * float(scales[level + 1]) ** 2 for level in range(fitted - 1)] + [
-    0.0
-]  # c s_{l+1}²; none on the last level
-released = args.floor * float(scales[fitted - 1]) ** 2 / args.release
-_stiffness = jax.jit(stiffness)
-
 keys = jax.random.split(
     jax.random.key(args.seed if args.walk_seed is None else args.walk_seed), len(temperatures) + 1
 )
-start = from_prior(
+model, origin = from_prior(
     keys[0],
     fitted,
     args.atoms,
@@ -446,24 +387,12 @@ start = from_prior(
     args.affine,
 )
 if args.centre:
-    start = Cascade(
-        tuple(
-            AtomicMeasure[jax.Array].full(jnp.zeros_like(level.atoms), level.weights)
-            for level in start.levels
-        ),
-        start.rule,
-        start.observation,
-        start.scales,
+    origin = Point(
+        Coordinates(
+            tuple(Level(level.atoms.zeros(), level.logits) for level in origin.value.levels)
+        )
     )
-walk = begun(
-    start,
-    chains(start, args.n, args.paths)
-    if args.draw
-    else every(start, args.n)
-    if args.all_paths
-    else listed(start, data)[0],
-    data,
-)
+walk = begun(origin)
 began = time.time()
 best, best_t, best_walk, worse, ended = math.inf, sigma2, None, 0, sigma2
 taken, tau = (
@@ -472,16 +401,10 @@ taken, tau = (
 )  # summed here in double precision: late steps are below float32's resolution of the total
 try:
     for index, t in enumerate(temperatures):
-        points = seen(t)
-        walk, before, blocks, settled = _cooled(walk, at(t), points), math.inf, 0, False
-        own = (
-            [max(t, floor) for floor in floors]
-            if args.floor > 0 and t >= released
-            else [t] * fitted
-        )
-        walk = tiered(walk, jnp.asarray(own, real) if own != [t] * fitted else None)
+        points, model = seen(t), model.at(at(t))
+        before, blocks, settled = math.inf, 0, False
         while blocks < args.most and not settled:
-            walk, trace = _traced(walk, jax.random.fold_in(keys[index + 1], blocks), points)
+            walk, trace = _traced(walk, model, jax.random.fold_in(keys[index + 1], blocks), points)
             tau += float(walk.time)
             restless = float(unrest(walk))
             walk = rested(walk)
@@ -492,12 +415,13 @@ try:
             settled = before - mean <= args.settle and restless <= args.rest
             before = mean
         taken += blocks * args.steps
-        found = walk.found
+        found = _expected(walk.point, model, points)
+        cascade = as_cascade(model, walk.point)
         if not bool(jnp.all(jnp.isfinite(found.log_likelihood))):
             raise FloatingPointError(f"the listed likelihood is not finite at t = {t:.3g}")
         constant = 0.5 * dimension * math.log(2.0 * math.pi * t)
         nll = -float(jnp.sum(found.log_likelihood)) - args.n * constant  # without the constant
-        slots = np.asarray(walk.lists.slots).reshape(-1, fitted)
+        slots = np.asarray(found.paths.value).reshape(-1, fitted)
         shares = np.asarray(found.shares, np.float64).reshape(-1)
         holding = [
             int((np.bincount(slots[:, level], shares, args.atoms) >= 1.0).sum())
@@ -507,30 +431,21 @@ try:
         spread = [
             float(jnp.mean(jnp.sum(((a - jnp.mean(a, axis=0)) ** 2).reshape(len(a), -1), axis=1)))
             / (dimension + 1 if args.affine else 1)
-            for a in walk.cascade.atoms
+            for a in cascade.atoms
         ]
         # 1 / Σ w²: how many atoms of a level hold its weight (Q with equal weights)
-        heavy = [float(1.0 / jnp.sum(level.weights**2)) for level in walk.cascade.levels]
-        rate = (
-            0.0
-            if args.affine
-            else float(
-                _stiffness(
-                    walk.cascade, walk.lists, found.shares, pace.prior, pace.mobility, pace.spring
-                )
-            )
-        )
-        row = {"t": t, "nll": nll, "K": [args.atoms] * fitted, "holding": holding, "spread": spread, "heavy": heavy, "unrest": restless, "t_levels": own, "potential": float(potential(walk, pace)), "steps": blocks * args.steps, "settled": settled,
-               "tau": tau, "rate": rate, "h": args.caution / rate if rate else None, "time": round(time.time() - began, 2)}  # fmt: skip
+        heavy = [float(1.0 / jnp.sum(level.weights**2)) for level in cascade.levels]
+        row = {"t": t, "nll": nll, "K": [args.atoms] * fitted, "holding": holding, "spread": spread, "heavy": heavy, "unrest": restless, "potential": float(potential(walk.point, model, found, terms)), "steps": blocks * args.steps, "settled": settled,
+               "tau": tau, "time": round(time.time() - began, 2)}  # fmt: skip
         with open(out / "log.jsonl", "a") as log:
             log.write(json.dumps(row) + "\n")
         print(f"t {t:9.3g}  -ll/N {nll / args.n + constant:10.3f}  atoms holding data {holding}  spread {' '.join(f'{v:.2f}' for v in spread)}  heavy {' '.join(f'{v:.1f}' for v in heavy)}  "
-              f"rate {rate:9.3g}  steps {blocks * args.steps:6d}{' ' if settled else '!'} tau {row['tau']:8.3f}  {row['time']:7.1f} s", flush=True)  # fmt: skip
+              f"steps {blocks * args.steps:6d}{' ' if settled else '!'} tau {row['tau']:8.3f}  {row['time']:7.1f} s", flush=True)  # fmt: skip
         if recorder:
             recorder.shown = None  # the support never changes: a snapshot at every temperature
-            recorder.sink(row, as_state(walk.cascade))
+            recorder.sink(row, as_state(cascade))
         if args.stop > 0:
-            held_now = held_at(walk.cascade, t) + constant  # with the kernel's constant
+            held_now = held_at(cascade, t) + constant  # with the kernel's constant
             if held_now < best:
                 best, best_t, best_walk, worse = held_now, t, walk, 0
             else:
@@ -547,14 +462,14 @@ except BaseException as err:  # a recorded run must not stay "running"
 elapsed = time.time() - began
 
 # --------------------------------------------------------------------------- the divergence
-fit = walk.cascade
+fit = as_cascade(model, walk.point)
 difference = score(fit, held_data, ended) - score(truth, held_data, ended)
 kl, se = float(difference.mean()), float(difference.std(ddof=1) / math.sqrt(difference.shape[0]))
 summary = {
     "atoms": args.atoms, "truth_K": list(args.ks), "kl": kl, "kl_se": se, "kl_median": float(np.median(difference)),
     "scored_at": ended, "train_nll_fit": float(score(fit, data, ended).mean()), "train_nll_truth": float(score(truth, data, ended).mean()),
     "seconds": round(elapsed, 1), "tau": tau, "steps": taken, "temperatures": len(temperatures), "precision": "float32",
-    "constants": {"caution": args.caution, "noise": args.noise, "hot": args.hot, "prior": args.prior, "mobility": args.mobility, "spring": args.spring, "sharp": args.sharp, "mass": args.mass, "evidence": args.evidence, "dirichlet": args.dirichlet, "rest": args.rest, "each": args.each, "seen": args.seen, "all_paths": args.all_paths, "centre": args.centre, "affine": args.affine, "noised": args.noised, "floor": args.floor, "release": args.release, "no_scales": args.no_scales, "drawn": args.draw, "settle": args.settle, "most": args.most, "steps": args.steps, "step": args.step, "paths": args.paths},
+    "constants": {"caution": args.caution, "noise": args.noise, "hot": args.hot, "prior": args.prior, "dirichlet": args.dirichlet, "rest": args.rest, "all_paths": args.all_paths, "centre": args.centre, "affine": args.affine, "noised": args.noised, "no_scales": args.no_scales, "settle": args.settle, "most": args.most, "steps": args.steps, "step": args.step, "paths": args.paths},
 }  # fmt: skip
 np.savez(out / "fit.npz", scales=np.asarray(fit.scales), **{f"atoms_{i}": np.asarray(level.atoms) for i, level in enumerate(fit.levels)},
          **{f"weights_{i}": np.asarray(level.weights) for i, level in enumerate(fit.levels)})  # fmt: skip
