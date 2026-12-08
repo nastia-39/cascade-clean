@@ -18,12 +18,18 @@ deviations of its noise (``walk.unrest``).  Both are chosen, not derived.
 **The data at ``t``** (``Heated``).  The walk at ``t`` may see the data through the same heat
 flow as the kernel: with noise of the variance ``t − σ²`` added, one draw per datum kept for the
 whole fit and scaled with ``t``.
+
+**The pace of a temperature** (``Stride``).  ``c`` may be chosen at every temperature from how
+stiff the function is where the walk arrives (``langevin.stiffness``), ``c = κ · 2 / λ``, and
+held for that temperature; the walk is then given the same time ``c × steps`` at every
+temperature, in whole blocks and no more than ``Settle.most`` of them, with no test of rest.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Iterator
+from dataclasses import replace
 
 import jax.numpy as jnp
 from jax import Array
@@ -32,12 +38,25 @@ from jaxtyping import PRNGKeyArray
 from clear import jx
 from clear.geometry import Frozen
 from clear.jx import Scalar
+from langevin.expectation import expected
+from langevin.metric import Diagonal, Fisher
 from langevin.model import Model
 from langevin.objective import Objective
 from langevin.search import PathSearch
+from langevin.stiffness import stiffest
 from langevin.walk import Pace, Walk, rested, traced, unrest
 
-__all__ = ["Best", "Cooling", "Heated", "Sampler", "Settle", "Settling", "Stage", "annealed"]
+__all__ = [
+    "Best",
+    "Cooling",
+    "Heated",
+    "Sampler",
+    "Settle",
+    "Settling",
+    "Stage",
+    "Stride",
+    "annealed",
+]
 
 
 # ---------------------------------------------------------------------- at one temperature
@@ -96,6 +115,8 @@ class Sampler(Frozen):
     search: PathSearch
     steps: int
     """The steps of a block."""
+    fisher: Fisher = Diagonal()
+    """The metric of a step."""
 
     def settled(
         self, walk: Walk, model: Model, batch: Array, key: PRNGKeyArray, rule: Settle
@@ -114,6 +135,7 @@ class Sampler(Frozen):
                 self.pace,
                 self.search,
                 self.steps,
+                self.fisher,
             )
             potential = trace[0] + jnp.mean(trace - trace[0])
             return Settling(
@@ -162,6 +184,32 @@ class Heated(Frozen):
         return self.data + math.sqrt(max(temperature - self.cold, 0.0)) * self.blur
 
 
+class Stride(Frozen):
+    """The pace and the length of a settling chosen at every temperature (the top of this
+    file).  All four are chosen, not derived."""
+
+    share: float
+    """``κ``: ``c = κ · 2 / λ``, ``λ`` the stiffness where the walk arrives; a step is stable
+    below ``κ = 1``."""
+    most: float
+    """``c`` at most."""
+    time: float
+    """``c × steps`` at every temperature; the steps are whole blocks, so it is at least this."""
+    products: int = 12
+    """The steps of Lanczos ``λ`` is found by."""
+
+    def pace(self, stiffness: float, noise: float | Scalar) -> Pace:
+        """The pace where the stiffness is ``stiffness``."""
+        caution = min(self.share * 2.0 / stiffness, self.most) if stiffness > 0 else self.most
+        return Pace(caution, noise)
+
+    def blocks(self, pace: Pace, steps: int, most: int) -> int:
+        """The blocks of ``steps`` steps that take the time of a temperature at ``pace``, and
+        no more than ``most``: where the function is so stiff that the time would take more,
+        the temperature gets less than its time."""
+        return min(most, max(1, math.ceil(self.time / (float(pace.caution) * steps) - 1e-9)))
+
+
 class Stage(Frozen):
     """A walk settled at one temperature of a cooling."""
 
@@ -173,6 +221,8 @@ class Stage(Frozen):
     settling: Settling
     taken: int
     """The steps taken in all, at this temperature and those before."""
+    pace: Pace
+    """The pace of its steps."""
 
 
 def annealed(
@@ -183,26 +233,51 @@ def annealed(
     cooling: Cooling,
     rule: Settle,
     key: PRNGKeyArray,
+    stride: Stride | None = None,
 ) -> Iterator[Stage]:
     """``walk`` settled at every temperature of ``cooling`` in turn, each from where the one
-    before left it.  Raises ``FloatingPointError`` where the potential is no number."""
+    before left it.  With ``stride`` the pace of each temperature is chosen there, and the
+    walk is given its time, in no more than ``rule.most`` blocks, and not tested for rest
+    (``rule.fall`` is not read).  Raises ``FloatingPointError`` where the potential is no number."""
 
     def settled(
-        walk: Walk, model: Model, batch: Array, key: PRNGKeyArray, rule: Settle
+        walk: Walk, model: Model, batch: Array, key: PRNGKeyArray, rule: Settle, pace: Pace
     ) -> Settling:
-        return sampler.settled(walk, model, batch, key, rule)
+        return replace(sampler, pace=pace).settled(walk, model, batch, key, rule)
 
-    settle = jx.compiled(settled)  # the sampler is closed over: its numbers are constants
+    def stiffness(walk: Walk, model: Model, batch: Array, key: PRNGKeyArray) -> Scalar:
+        assert stride is not None
+        found = expected(walk.point, model, batch, sampler.search)
+        return stiffest(
+            walk.point,
+            model,
+            found,
+            batch,
+            sampler.objective,
+            sampler.fisher,
+            key,
+            stride.products,
+        )
+
+    settle = jx.compiled(settled)  # the sampler is closed over: all but its pace are constants
+    measured = jx.compiled(stiffness)
     temperatures = cooling.temperatures()
     keys = jx.split_key(key, len(temperatures))
     taken = 0
     for index, temperature in enumerate(temperatures):
         batch, model = heated.at(temperature), model.at(jx.asarray(temperature, model.dtype))
-        settling = settle(walk, model, batch, keys[index], rule)
+        pace, at = sampler.pace, rule
+        if stride is not None:
+            probe = jx.fold_key(keys[index], 1)
+            pace = stride.pace(float(measured(walk, model, batch, probe)), sampler.pace.noise)
+            at = Settle(-math.inf, rule.rest, stride.blocks(pace, sampler.steps, int(rule.most)))
+        dtype = model.dtype
+        held = Pace(jx.asarray(pace.caution, dtype), jx.asarray(pace.noise, dtype))
+        settling = settle(walk, model, batch, keys[index], at, held)
         if not bool(settling.finite):
             raise FloatingPointError(f"the potential is not finite at t = {temperature:.3g}")
         walk, taken = settling.walk, taken + int(settling.blocks) * sampler.steps
-        yield Stage(temperature, model, batch, settling, taken)
+        yield Stage(temperature, model, batch, settling, taken, pace)
 
 
 # -------------------------------------------------------------------------- when to stop it

@@ -34,9 +34,10 @@ import numpy as np
 from clean.scene import draw_shift
 
 from clear.geometry import Point
-from langevin.annealing import Best, Cooling, Heated, Sampler, Settle, Stage, annealed
+from langevin.annealing import Best, Cooling, Heated, Sampler, Settle, Stage, Stride, annealed
 from langevin.euclidean import AffineMaps, Coordinates, Level, Logits, Shifts
 from langevin.expectation import expected
+from langevin.metric import Blocks, Diagonal
 from langevin.model import Model
 from langevin.objective import Objective, PriorTerms
 from langevin.search import Beam, Whole
@@ -129,6 +130,18 @@ ap.add_argument(
     default=1.0,
     help="the starting t, as a multiple of the largest eigenvalue of the covariance of the data",
 )
+ap.add_argument(
+    "--stiff",
+    type=float,
+    default=0.0,
+    help="κ: c of every temperature is κ · 2 / λ, λ the stiffness where the walk arrives (at most --caution); 0: c is --caution",
+)
+ap.add_argument(
+    "--time",
+    type=float,
+    default=60.0,
+    help="with --stiff: c × steps at every temperature, in blocks of --steps (at most --most), with no test of rest",
+)
 ap.add_argument("--seed", type=int, default=0)
 ap.add_argument(
     "--affine",
@@ -139,6 +152,11 @@ ap.add_argument(
     "--noised",
     action="store_true",
     help="the walk at t sees the data with Gaussian noise of variance t − σ² added (one draw per datum, kept for the whole run and scaled with t): the data pass through the same heat flow as the kernel",
+)
+ap.add_argument(
+    "--blocks",
+    action="store_true",
+    help="the metric of a step keeps, for every row of an atom, the whole block of its coordinates (langevin.metric.Blocks), not its diagonal: under the affine rule (b_i, A_i1, …, A_id) are no longer treated as if they did not share the input state",
 )
 ap.add_argument(
     "--sigma-unknown",
@@ -280,7 +298,7 @@ if args.db:
     extra = {"seed": args.seed, "scales": [float(v) for v in scales], "eval_n": int(held.shape[0]),
              "metric": "langevin", "paths": args.paths, "slots": args.atoms, "langevin_dirichlet": args.dirichlet, "langevin_rest": args.rest, "langevin_all_paths": args.all_paths,
              "truth_weights": "equal" if args.equal_weights else "simplex", "langevin_caution": args.caution, "langevin_hot": args.hot, "langevin_noise": args.noise,
-             "langevin_prior": args.prior, "fit_levels": fitted, "walk_seed": args.seed if args.walk_seed is None else args.walk_seed, "fit_scales": "none" if args.no_scales else "2^-l", "langevin_affine": args.affine, "langevin_noised": args.noised, "langevin_sigma_unknown": args.sigma_unknown, "langevin_paths": "all" if args.all_paths else "found anew", "langevin_settle": args.settle, "langevin_most": args.most, "langevin_steps": args.steps, "cooling_step": args.step,
+             "langevin_prior": args.prior, "fit_levels": fitted, "walk_seed": args.seed if args.walk_seed is None else args.walk_seed, "fit_scales": "none" if args.no_scales else "2^-l", "langevin_affine": args.affine, "langevin_noised": args.noised, "langevin_blocks": args.blocks, "langevin_stiff": args.stiff, "langevin_time": args.time if args.stiff > 0 else None, "langevin_sigma_unknown": args.sigma_unknown, "langevin_paths": "all" if args.all_paths else "found anew", "langevin_settle": args.settle, "langevin_most": args.most, "langevin_steps": args.steps, "cooling_step": args.step,
              "held_out_paths": args.paths, "langevin_width": args.width or 2 * args.paths}  # fmt: skip
     target: dict[float, float] = {}
 
@@ -339,9 +357,14 @@ objective = Objective(PriorTerms(prior=at(args.prior), dirichlet=at(args.dirichl
 width = args.width or 2 * args.paths
 search = Whole() if args.all_paths else Beam(args.paths, width)
 sampler = Sampler(
-    objective, Pace(caution=at(args.caution), noise=at(args.noise)), search, args.steps
+    objective,
+    Pace(caution=at(args.caution), noise=at(args.noise)),
+    search,
+    args.steps,
+    Blocks() if args.blocks else Diagonal(),
 )
 rule = Settle(args.settle, args.rest, args.most)
+stride = Stride(args.stiff, args.caution, args.time) if args.stiff > 0 else None
 print(f"N {args.n} d {dimension} scales {scales.tolist()} sigma {args.sigma} truth K {args.ks}; "
       f"fit {args.atoms} atoms a level, {args.paths} paths a datum; {len(cooling.temperatures())} temperatures "
       f"from {hot:.3g}, blocks of {args.steps} steps until the potential falls by <= {args.settle} (at most {args.most}), "
@@ -381,12 +404,12 @@ def report(stage: Stage) -> None:
     ]
     # 1 / Σ w²: how many atoms of a level hold its weight (Q with equal weights)
     heavy = [float(1.0 / np.sum(weight**2)) for weight in weights_of(walk.point)]
-    row = {"t": t, "nll": nll, "K": [args.atoms] * fitted, "holding": holding, "spread": spread, "heavy": heavy, "unrest": float(settling.unrest), "potential": float(objective.potential(walk.point, model, found)), "steps": blocks * args.steps, "settled": settled,
+    row = {"t": t, "nll": nll, "K": [args.atoms] * fitted, "holding": holding, "spread": spread, "heavy": heavy, "unrest": float(settling.unrest), "potential": float(objective.potential(walk.point, model, found)), "steps": blocks * args.steps, "settled": settled, "caution": float(stage.pace.caution),
            "tau": stage.taken * args.caution, "time": round(time.time() - began, 2)}  # fmt: skip
     with open(out / "log.jsonl", "a") as log:
         log.write(json.dumps(row) + "\n")
     print(f"t {t:9.3g}  -ll/N {nll / args.n + constant:10.3f}  atoms holding data {holding}  spread {' '.join(f'{v:.2f}' for v in spread)}  heavy {' '.join(f'{v:.1f}' for v in heavy)}  "
-          f"steps {blocks * args.steps:6d}{' ' if settled else '!'} tau {row['tau']:8.3f}  {row['time']:7.1f} s", flush=True)  # fmt: skip
+          f"c {row['caution']:.3f} steps {blocks * args.steps:6d}{' ' if settled else '!'} tau {row['tau']:8.3f}  {row['time']:7.1f} s", flush=True)  # fmt: skip
     if recorder:
         recorder.shown = None  # the support never changes: a snapshot at every temperature
         recorder.sink(row, as_state(model, walk.point))
@@ -402,6 +425,7 @@ try:
         cooling,
         rule,
         jax.random.key(args.seed if args.walk_seed is None else args.walk_seed),
+        stride,
     ):
         report(stage)
         latest, t = stage, stage.temperature
@@ -432,7 +456,7 @@ summary = {
     "atoms": args.atoms, "truth_K": list(args.ks), "kl": kl, "kl_se": se, "kl_median": float(np.median(difference)),
     "scored_at": ended, "train_nll_fit": float(score(fit, model, data, ended).mean()), "train_nll_truth": float(score(truth, truth_model, data, ended).mean()),
     "seconds": round(elapsed, 1), "tau": tau, "steps": taken, "temperatures": len(cooling.temperatures()), "precision": "float32",
-    "constants": {"caution": args.caution, "noise": args.noise, "hot": args.hot, "prior": args.prior, "dirichlet": args.dirichlet, "rest": args.rest, "all_paths": args.all_paths, "affine": args.affine, "noised": args.noised, "sigma_unknown": args.sigma_unknown, "no_scales": args.no_scales, "settle": args.settle, "most": args.most, "steps": args.steps, "step": args.step, "paths": args.paths},
+    "constants": {"caution": args.caution, "noise": args.noise, "hot": args.hot, "prior": args.prior, "dirichlet": args.dirichlet, "rest": args.rest, "all_paths": args.all_paths, "affine": args.affine, "noised": args.noised, "blocks": args.blocks, "sigma_unknown": args.sigma_unknown, "no_scales": args.no_scales, "settle": args.settle, "most": args.most, "steps": args.steps, "step": args.step, "paths": args.paths},
 }  # fmt: skip
 
 

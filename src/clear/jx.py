@@ -39,6 +39,7 @@ __all__ = [
     "flatnonzero",
     "fold_key",
     "grid",
+    "inverse",
     "jacobian",
     "hessian",
     "jvp",
@@ -322,6 +323,11 @@ def diagonal(a: Array) -> Array:
 def solve(a: Array, b: Array) -> Array:
     """``a⁻¹ b`` for a square matrix ``a`` ``(n, n)`` and a vector ``b`` ``(n,)``."""
     return jnp.linalg.solve(a, b)
+
+
+def inverse(a: Array) -> Array:
+    """``jnp.linalg.inv``: the inverse of every square matrix ``(…, n, n)``."""
+    return jnp.linalg.inv(a)
 
 
 def cholesky(a: Array) -> Array:

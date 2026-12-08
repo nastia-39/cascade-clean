@@ -127,6 +127,21 @@ class Shifts(Euclidean):
         states ``(…, d)``: that of ``b``, ``1/d``."""
         return jx.ones(states.shape[:-1], states.dtype) / self.dimension
 
+    def rows(self) -> Array:
+        """``(Q, d, 1)``: for every coordinate ``i`` of ``φ``, the coordinates of the atom that
+        make it: ``b_i`` alone."""
+        return self.value[..., None]
+
+    @classmethod
+    def of_rows(cls, rows: Array) -> Shifts:
+        """The shifts whose ``rows`` are these."""
+        return cls(rows[..., 0])
+
+    def factors(self, states: Array) -> Array:
+        """``(…, 1)``: what the coordinates of a row are multiplied by in ``φ`` at the input
+        states ``(…, d)``: ``φ_i = b_i · 1``."""
+        return jx.ones((*states.shape[:-1], 1), states.dtype)
+
     def gathered(self, along: Derivatives, inputs: Array, gather: Gather) -> DiagonalForm[Shifts]:
         """``gather`` of every coordinate of the atoms.  ``along``, ``(B, S, d)``, holds the
         partials of every path in the ``b`` of the atom it takes."""
@@ -174,6 +189,21 @@ class AffineMaps(Euclidean):
         """``(…,)``: the variance the prior gives one coordinate of ``φ`` at each of the
         states ``x`` ``(…, d)``: that of ``b + A x``, ``(1 + |x|²) / d``."""
         return (1.0 + jnp.sum(states**2, axis=-1)) / self.dimension
+
+    def rows(self) -> Array:
+        """``(Q, d, d + 1)``: for every coordinate ``i`` of ``φ``, the coordinates of the atom
+        that make it: ``(b_i, A_{i1}, …, A_{id})``."""
+        return jnp.concatenate([self.offset[..., None], self.matrix], axis=-1)
+
+    @classmethod
+    def of_rows(cls, rows: Array) -> AffineMaps:
+        """The affine maps whose ``rows`` are these."""
+        return cls(rows[..., 0], rows[..., 1:])
+
+    def factors(self, states: Array) -> Array:
+        """``(…, d + 1)``: what the coordinates of a row are multiplied by in ``φ`` at the
+        input states ``x`` ``(…, d)``: ``φ_i = b_i · 1 + Σ_j A_{ij} x_j``, so ``(1, x)``."""
+        return jnp.concatenate([jx.ones((*states.shape[:-1], 1), states.dtype), states], axis=-1)
 
     def gathered(
         self, along: Derivatives, inputs: Array, gather: Gather

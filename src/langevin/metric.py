@@ -21,6 +21,23 @@ The levels are gone through from the finest to the coarsest, with ``Mᵀ(y − e
 carried back (``Pulled``); at a level the paths and the shares of the E-step are those of
 ``Through``.  Which coordinates an atom has, and what its level does to ``M``,
 are asked of the atoms (``gathered``, ``backed`` of ``langevin.euclidean``).
+
+**In blocks** (``Blocks``).  The coordinates of an atom come in rows: those that make the
+coordinate ``i`` of ``φ``, ``θ_i = b_i`` for a shift and ``(b_i, A_{i1}, …, A_{id})`` for an
+affine map, with ``φ_i = θ_i · f`` for the factors ``f`` of the input state, ``1`` and
+``(1, x)``.  The diagonal metric keeps ``Σ_n a_n²`` of every coordinate; the block one keeps,
+for every row, the whole of
+
+    G = γ d I + Σ_n a_n a_nᵀ,        a_n = Σ_{κ ∋ k} r_κ g_κ f_κ        (P = 1 or d + 1 wide),
+
+so the coordinates of a row are not treated as if they did not share their inputs.  Rows are
+still apart, and so are atoms and levels.  With ``c_κ = g_κ² + h_κ`` and ``u_n = G⁻¹ a_n``,
+
+    ∂a_n / ∂θ_j = Σ_{κ ∋ k} r_κ c_κ f_κ f_{κ,j} − a_n a_{n,j},
+
+    div G⁻¹ = −Σ_n [ G⁻¹ Σ_κ r_κ c_κ (f_κ·u_n) f_κ + u_n ( Σ_κ r_κ c_κ f_κᵀG⁻¹f_κ − 2 a_n·u_n ) ],
+
+which for ``P = 1`` is ``−∂G / G²`` of the diagonal metric.  The logits keep the diagonal one.
 """
 
 from __future__ import annotations
@@ -30,17 +47,30 @@ from functools import reduce
 import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
+from jaxtyping import PRNGKeyArray
 
 from clear import jx
-from clear.geometry import Frozen, Point
+from clear.geometry import Cotangent, Frozen, Point, Tangent
 from clear.jx import Scalar
-from clear.metric import Derivatives, DiagonalForm
+from clear.metric import BlockMetric, Derivatives, DiagonalForm, DiagonalMetric
 from langevin.euclidean import Atoms, Coordinates, Level, Logits
 from langevin.expectation import Expected
 from langevin.index import AtomIdx, LevelIdx, PerLevel
 from langevin.model import Model
+from langevin.objective import PriorTerms
 
-__all__ = ["Pulled", "Through", "empirical_fisher"]
+__all__ = [
+    "BlockedMetric",
+    "Blocks",
+    "Diagonal",
+    "Fisher",
+    "LevelMetric",
+    "Pulled",
+    "Seen",
+    "Through",
+    "empirical_fisher",
+    "seen_by_levels",
+]
 
 
 class Pulled(Frozen):
@@ -108,6 +138,45 @@ class Through(Frozen):
         square, slope = jx.vmap(of_datum)(self.shares, self.slots.value)
         return DiagonalForm(Logits(jnp.sum(square, axis=0)), Logits(jnp.sum(slope, axis=0)))
 
+    def scores(self, along: Derivatives, factors: Array) -> Array:
+        """``a_n`` ``(B, Q, d, P)``: for each datum the partials of ``log p(y_n)`` in the rows
+        of every atom, ``Σ_{κ ∋ k} r_κ g_κ f_κ``, with ``along`` ``(B, S, d)`` the partials of
+        every path in ``b`` and ``factors`` ``(B, S, P)`` those of its row."""
+
+        def of_datum(share: Array, passed: Array, own: Array, factor: Array) -> Array:
+            held = (share[:, None] * own)[:, :, None] * factor[:, None, :]
+            return jx.segment_sum(held, passed, self.room)
+
+        return jx.vmap(of_datum)(self.shares, self.slots.value, along.first, factors)
+
+    def of_rows(self, along: Derivatives, factors: Array) -> Array:
+        """``Σ_n a_n a_nᵀ`` ``(Q, d, P, P)``: the block of the data for every row of every
+        atom."""
+        scores = self.scores(along, factors)
+        return jx.einsum("nqip,nqir->qipr", scores, scores)
+
+    def turn_of_rows(self, along: Derivatives, factors: Array, inverse: Array) -> Array:
+        """``div G⁻¹`` ``(Q, d, P)`` for the rows of every atom, with ``inverse``
+        ``(Q, d, P, P)`` the inverse of their blocks (the top of this file)."""
+        scores = self.scores(along, factors)
+        risen = jx.einsum("qipr,nqir->nqip", inverse, scores)  # u_n
+        curved = self.shares[..., None] * (along.first**2 + along.second)  # r c  (B, S, d)
+
+        def of_datum(
+            weight: Array, passed: Array, factor: Array, own: Array
+        ) -> tuple[Array, Array]:
+            met = jx.einsum("sp,sip->si", factor, own[passed])  # f·u
+            size = jx.einsum("sp,sipr,sr->si", factor, inverse[passed], factor)  # fᵀG⁻¹f
+            first = jx.segment_sum(
+                (weight * met)[:, :, None] * factor[:, None, :], passed, self.room
+            )
+            return first, jx.segment_sum(weight * size, passed, self.room)
+
+        first, traces = jx.vmap(of_datum)(curved, self.slots.value, factors, risen)
+        within = traces - 2.0 * jnp.sum(scores * risen, axis=-1)
+        second = jnp.sum(risen * within[..., None], axis=0)
+        return -(jx.einsum("qipr,qir->qip", inverse, jnp.sum(first, axis=0)) + second)
+
     def of_level(self, level: Level, along: Derivatives, inputs: Array) -> DiagonalForm[Level]:
         """The form of the data for the level: its atoms, with ``along`` the partials of
         every path in the ``b`` of the atom it takes and ``inputs`` its input state, and its
@@ -120,31 +189,159 @@ class Through(Frozen):
         )
 
 
+class Seen(Frozen):
+    """What the form of the data is made of at one level."""
+
+    through: Through
+    along: Derivatives
+    """``g`` and ``h`` of every path in the ``b`` of the atom it takes, each ``(B, S, d)``."""
+    inputs: Array
+    """The input state of the level along every path ``(B, S, d)``."""
+
+
+def seen_by_levels(
+    x: Point[Coordinates], model: Model, found: Expected, batch: Array
+) -> PerLevel[Seen]:
+    """What every level is seen through at ``x``, with ``found`` the E-step there.  The
+    levels are gone through from the finest to the coarsest (the top of this file)."""
+    levels = x.value.levels
+    states = model.reached(x.value, found.paths)
+
+    def one_back(
+        so_far: tuple[Pulled, tuple[Seen, ...]], numbered: tuple[LevelIdx, Level]
+    ) -> tuple[Pulled, tuple[Seen, ...]]:
+        pulled, finer = so_far
+        level, its = numbered
+        through = Through(found.shares, found.paths[level], its.atoms.count)
+        along = pulled.derivatives(model.scales[level], model.variance)
+        earlier = (
+            pulled
+            if levels.is_first(level)
+            else pulled.back(its.atoms, through.slots, model.scales[level])
+        )
+        return earlier, (Seen(through, along, states.into(level)), *finer)
+
+    last = Pulled(batch[:, None, :] - states.endpoint, None)
+    nothing: tuple[Seen, ...] = ()
+    return PerLevel(reduce(one_back, levels.reversed_items(), (last, nothing))[1])
+
+
 def empirical_fisher(
     x: Point[Coordinates], model: Model, found: Expected, batch: Array
 ) -> DiagonalForm[Coordinates]:
     """What the data give the metric at ``x``, with ``found`` the E-step there: for every
     coordinate of every atom ``Σ_n a_n²``, and for every logit ``Σ_n (r_n − w)²`` (the top of
     this file)."""
-    levels = x.value.levels
-    states = model.reached(x.value, found.paths)
-
-    def one_back(
-        so_far: tuple[Pulled, tuple[DiagonalForm[Level], ...]], numbered: tuple[LevelIdx, Level]
-    ) -> tuple[Pulled, tuple[DiagonalForm[Level], ...]]:
-        pulled, finer = so_far
-        level, its = numbered
-        through = Through(found.shares, found.paths[level], its.atoms.count)
-        along = pulled.derivatives(model.scales[level], model.variance)
-        form = through.of_level(its, along, states.into(level))
-        earlier = (
-            pulled
-            if levels.is_first(level)
-            else pulled.back(its.atoms, through.slots, model.scales[level])
-        )
-        return earlier, (form, *finer)
-
-    last = Pulled(batch[:, None, :] - states.endpoint, None)
-    nothing: tuple[DiagonalForm[Level], ...] = ()
-    forms = reduce(one_back, levels.reversed_items(), (last, nothing))[1]
+    seen = seen_by_levels(x, model, found, batch)
+    forms = tuple(
+        seen[level].through.of_level(its, seen[level].along, seen[level].inputs)
+        for level, its in x.value.levels.items()
+    )
     return Coordinates.form(PerLevel(forms))
+
+
+# ------------------------------------------------------------------------------ in blocks
+class LevelMetric(Frozen):
+    """The metric of one level: in blocks on the rows of its atoms, diagonal on its logits."""
+
+    atoms: Atoms
+    """The atoms of the level at the point: their kind says what their rows are."""
+    rows: BlockMetric
+    logits: DiagonalMetric[Logits]
+
+    def sharp(self, xi: Level) -> Level:
+        return Level(
+            self.atoms.of_rows(self.rows.sharp(Cotangent(xi.atoms.rows())).value),
+            self.logits.sharp(Cotangent(xi.logits)).value,
+        )
+
+    def cometric(self) -> Level:
+        return Level(self.atoms.of_rows(self.rows.cometric()), self.logits.cometric())
+
+    def divergence(self) -> Level:
+        return Level(
+            self.atoms.of_rows(self.rows.divergence().value), self.logits.divergence().value
+        )
+
+    def noise(self, key: PRNGKeyArray) -> Level:
+        of_atoms, of_logits = jx.split_key(key, 2)
+        return Level(
+            self.atoms.of_rows(self.rows.noise(of_atoms).value),
+            self.logits.noise(of_logits).value,
+        )
+
+
+class BlockedMetric(Frozen):
+    """A metric at a point of the walk with no product between two levels: that of every
+    level (``LevelMetric``).  The same four maps as ``DiagonalMetric``."""
+
+    levels: PerLevel[LevelMetric]
+
+    def sharp(self, xi: Cotangent[Coordinates]) -> Tangent[Coordinates]:
+        """``ξ^#``."""
+        parts = xi.value.levels
+        return Tangent(
+            Coordinates(tuple(its.sharp(parts[level]) for level, its in self.levels.items()))
+        )
+
+    def cometric(self) -> Coordinates:
+        """The diagonal of ``G⁻¹``: the variance ``noise`` gives every coordinate."""
+        return Coordinates(self.levels.map(lambda its: its.cometric()))
+
+    def divergence(self) -> Tangent[Coordinates]:
+        """``div G⁻¹``."""
+        return Tangent(Coordinates(self.levels.map(lambda its: its.divergence())))
+
+    def noise(self, key: PRNGKeyArray) -> Tangent[Coordinates]:
+        """A tangent drawn with the covariance ``G⁻¹``."""
+        keys = jx.split_key(key, len(self.levels))
+        return Tangent(
+            Coordinates(tuple(its.noise(keys[level]) for level, its in self.levels.items()))
+        )
+
+
+# ----------------------------------------------------------------- which metric a step has
+class Diagonal(Frozen):
+    """The diagonal metric: for every coordinate ``G`` of the priors and of the data."""
+
+    def at(
+        self, x: Point[Coordinates], model: Model, found: Expected, batch: Array, priors: PriorTerms
+    ) -> DiagonalMetric[Coordinates]:
+        """The metric at ``x``, with ``found`` the E-step there."""
+        fisher = empirical_fisher(x, model, found, batch)
+        return DiagonalMetric[Coordinates].of(priors.form(x) + fisher)
+
+
+class Blocks(Frozen):
+    """The metric in blocks over the rows of the atoms (the top of this file); diagonal on
+    the logits, as ``Diagonal``."""
+
+    def at(
+        self, x: Point[Coordinates], model: Model, found: Expected, batch: Array, priors: PriorTerms
+    ) -> BlockedMetric:
+        """The metric at ``x``, with ``found`` the E-step there."""
+        seen = seen_by_levels(x, model, found, batch)
+        prior = priors.form(x)
+        firm = priors.prior * x.value.dimension
+
+        def of_level(level: LevelIdx, its: Level) -> LevelMetric:
+            through, along = seen[level].through, seen[level].along
+            factors = its.atoms.factors(seen[level].inputs)
+            rows = BlockMetric.of(
+                through.scores(along, factors),
+                firm,
+                lambda inverse: through.turn_of_rows(along, factors, inverse),
+            )
+            of_prior = DiagonalForm(
+                prior.weight.levels[level].logits, prior.derivative.levels[level].logits
+            )
+            logits = DiagonalMetric[Logits].of(of_prior + through.of_logits(its.logits))
+            return LevelMetric(its.atoms, rows, logits)
+
+        return BlockedMetric(
+            PerLevel(tuple(of_level(level, its) for level, its in x.value.levels.items()))
+        )
+
+
+type Fisher = Diagonal | Blocks
+"""Which metric a step is taken in."""

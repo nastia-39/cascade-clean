@@ -36,10 +36,10 @@ from jaxtyping import PRNGKeyArray
 from clear import jx
 from clear.geometry import Frozen, Point, Tangent
 from clear.jx import Scalar
-from clear.metric import DiagonalMetric, differential
+from clear.metric import differential
 from langevin.euclidean import LEAST_LOGIT, Coordinates, Level, Logits
-from langevin.expectation import expected
-from langevin.metric import empirical_fisher
+from langevin.expectation import Expected, expected
+from langevin.metric import Fisher
 from langevin.model import Model
 from langevin.objective import Objective
 from langevin.search import PathSearch
@@ -49,6 +49,7 @@ __all__ = [
     "Sway",
     "Walk",
     "begun",
+    "moved",
     "rested",
     "retracted",
     "stepped",
@@ -124,6 +125,35 @@ def retracted(x: Point[Coordinates]) -> Point[Coordinates]:
     return Point(Coordinates(levels))
 
 
+def moved(
+    walk: Walk,
+    model: Model,
+    found: Expected,
+    batch: Array,
+    key: PRNGKeyArray,
+    objective: Objective,
+    pace: Pace,
+    fisher: Fisher,
+) -> Walk:
+    """The walk moved by one step with the E-step ``found`` at its point held: the
+    differential of the objective, the metric, and ``x ← R(x + u)`` (the top of this file)."""
+    x = walk.point
+
+    def held(coordinates: Coordinates) -> Scalar:
+        return objective(coordinates, model, found, batch)
+
+    xi = differential(held, x)[1]
+    metric = fisher.at(x, model, found, batch, objective.priors)
+    drift = (-pace.caution) * metric.sharp(xi) + (pace.noise * pace.caution) * metric.divergence()
+    shake = jnp.sqrt(2.0 * pace.noise * pace.caution) * metric.noise(key)
+    sway = Sway(
+        walk.sway.drift + drift,
+        walk.sway.variance + (2.0 * pace.noise * pace.caution) * metric.cometric(),
+    )
+    time = walk.time + jx.asarray(pace.caution, walk.time.dtype)
+    return Walk(retracted(x + (drift + shake)), time, sway)
+
+
 def stepped(
     walk: Walk,
     model: Model,
@@ -132,27 +162,13 @@ def stepped(
     objective: Objective,
     pace: Pace,
     search: PathSearch,
+    fisher: Fisher,
 ) -> tuple[Walk, Scalar]:
-    """One step on ``batch`` (the top of this file), and the potential at the point the step
-    was taken from."""
-    x = walk.point
-    found = expected(x, model, batch, search)
-
-    def held(coordinates: Coordinates) -> Scalar:
-        return objective(coordinates, model, found, batch)
-
-    xi = differential(held, x)[1]
-    fisher = empirical_fisher(x, model, found, batch)
-    metric = DiagonalMetric[Coordinates].of(objective.priors.form(x) + fisher)
-    drift = (-pace.caution) * metric.sharp(xi) + (pace.noise * pace.caution) * metric.divergence()
-    shake = jnp.sqrt(2.0 * pace.noise * pace.caution) * metric.noise(key)
-    after = retracted(x + (drift + shake))
-    sway = Sway(
-        walk.sway.drift + drift,
-        walk.sway.variance + (2.0 * pace.noise * pace.caution) * metric.cometric(),
-    )
-    time = walk.time + jx.asarray(pace.caution, walk.time.dtype)
-    return Walk(after, time, sway), objective.potential(x, model, found)
+    """One step on ``batch`` (the top of this file): the E-step at the point, then ``moved``.
+    Also the potential at the point the step was taken from."""
+    found = expected(walk.point, model, batch, search)
+    after = moved(walk, model, found, batch, key, objective, pace, fisher)
+    return after, objective.potential(walk.point, model, found)
 
 
 def traced(
@@ -164,10 +180,11 @@ def traced(
     pace: Pace,
     search: PathSearch,
     steps: int,
+    fisher: Fisher,
 ) -> tuple[Walk, Array]:
     """``steps`` steps on ``batch``, and the potential each was taken from, ``(steps,)``."""
 
     def advanced(present: Walk, step_key: PRNGKeyArray) -> tuple[Walk, Scalar]:
-        return stepped(present, model, batch, step_key, objective, pace, search)
+        return stepped(present, model, batch, step_key, objective, pace, search, fisher)
 
     return jx.scan(advanced, walk, jx.split_key(key, steps))

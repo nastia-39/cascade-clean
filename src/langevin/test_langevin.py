@@ -17,7 +17,13 @@ import pytest  # noqa: E402
 
 from clear import jx  # noqa: E402
 from clear.geometry import Cotangent, Frozen, Point, Tangent  # noqa: E402
-from clear.metric import DiagonalForm, DiagonalMetric, differential, pair  # noqa: E402
+from clear.metric import (  # noqa: E402
+    BlockMetric,
+    DiagonalForm,
+    DiagonalMetric,
+    differential,
+    pair,
+)
 from langevin.annealing import (  # noqa: E402
     Best,
     Cooling,
@@ -26,6 +32,7 @@ from langevin.annealing import (  # noqa: E402
     Settle,
     Settling,
     Stage,
+    Stride,
     annealed,
 )
 from langevin.euclidean import (  # noqa: E402
@@ -38,10 +45,16 @@ from langevin.euclidean import (  # noqa: E402
 )
 from langevin.expectation import Expected, expected  # noqa: E402
 from langevin.index import AtomIdx, LevelIdx, Paths, PerLevel  # noqa: E402
-from langevin.metric import empirical_fisher  # noqa: E402
+from langevin.metric import (  # noqa: E402
+    Blocks,
+    Diagonal,
+    empirical_fisher,
+    seen_by_levels,
+)
 from langevin.model import Model  # noqa: E402
 from langevin.objective import Objective, PriorTerms  # noqa: E402
 from langevin.search import Beam, Whole  # noqa: E402
+from langevin.stiffness import stiffest  # noqa: E402
 from langevin.walk import (  # noqa: E402
     Pace,
     begun,
@@ -531,7 +544,9 @@ def test_with_every_path_a_step_is_the_step_written_out(affine):
     model, x, data = scene(2, 3, affine)
     terms, pace = PriorTerms(prior=0.7, dirichlet=1.3), Pace(caution=0.2, noise=0.0)
     exact = exactly(x, model, data, terms)
-    new, value = stepped(begun(x), model, data, jx.key(0), Objective(terms), pace, Whole())
+    new, value = stepped(
+        begun(x), model, data, jx.key(0), Objective(terms), pace, Whole(), Diagonal()
+    )
     moved = retracted(Point(exact.shaped(exact.flat - 0.2 * exact.differential / exact.weight)))
     np.testing.assert_allclose(leaves(new.point), leaves(moved), rtol=1e-8, atol=1e-11)
     np.testing.assert_allclose(value, exact.value, rtol=1e-10)
@@ -547,7 +562,7 @@ def test_with_every_path_the_drift_and_the_noise_are_those_written_out(affine):
     model, x, data = scene(2, 3, affine)
     terms, pace = PriorTerms(prior=0.7, dirichlet=1.3), Pace(caution=jnp.asarray(0.2), noise=1.0)
     exact = exactly(x, model, data, terms)
-    new, _ = stepped(begun(x), model, data, jx.key(0), Objective(terms), pace, Whole())
+    new, _ = stepped(begun(x), model, data, jx.key(0), Objective(terms), pace, Whole(), Diagonal())
     drift = -0.2 * exact.differential / exact.weight - 0.2 * exact.slope / exact.weight**2
     np.testing.assert_allclose(leaves(new.sway.drift), drift, rtol=1e-7, atol=1e-10)
     np.testing.assert_allclose(leaves(new.sway.variance), 0.4 / exact.weight, rtol=1e-9)
@@ -564,7 +579,15 @@ def test_steps_on_paths_found_anew(affine):
     terms, search = PriorTerms(), Beam(4, 8)
     run = jax.jit(traced, static_argnames="steps")
     ended, trace = run(
-        begun(x), model, data, jx.key(0), Objective(terms), Pace(noise=0.0), search, steps=50
+        begun(x),
+        model,
+        data,
+        jx.key(0),
+        Objective(terms),
+        Pace(noise=0.0),
+        search,
+        steps=50,
+        fisher=Diagonal(),
     )
     first = Objective(terms).potential(x, model, expected(x, model, data, search))
     np.testing.assert_allclose(trace[0], first, rtol=1e-10)
@@ -572,7 +595,17 @@ def test_steps_on_paths_found_anew(affine):
     assert float(trace[-1]) < float(trace[0])
     for given in logits(ended.point.value):
         np.testing.assert_allclose(jx.logsumexp(given), 0.0, atol=1e-10)
-    shaken, _ = run(begun(x), model, data, jx.key(0), Objective(terms), Pace(), search, steps=50)
+    shaken, _ = run(
+        begun(x),
+        model,
+        data,
+        jx.key(0),
+        Objective(terms),
+        Pace(),
+        search,
+        steps=50,
+        fisher=Diagonal(),
+    )
     assert bool(jnp.all(jnp.isfinite(leaves(shaken.point))))
     assert float(unrest(shaken)) > 0.0
 
@@ -591,11 +624,19 @@ def test_the_steps_keep_the_priors(affine, noise, dirichlet):
     )
 
     def advanced(present, key):
-        after, _ = stepped(present, hot, data, key, Objective(terms), pace, Whole())
+        after, _ = stepped(present, hot, data, key, Objective(terms), pace, Whole(), Diagonal())
         return after, after.point
 
     start, _ = jax.jit(traced, static_argnames="steps")(
-        begun(x), hot, data, jx.key(3), Objective(terms), pace, Whole(), steps=5000
+        begun(x),
+        hot,
+        data,
+        jx.key(3),
+        Objective(terms),
+        pace,
+        Whole(),
+        steps=5000,
+        fisher=Diagonal(),
     )
     seen = jax.jit(lambda first, keys: jx.scan(advanced, first, keys)[1])(
         start, jx.split_key(jx.key(4), 200000)
@@ -665,7 +706,15 @@ def test_one_block_of_a_settling_is_a_block_of_the_walk(affine):
     sampler, key = sampler_of(noise=1.0), jx.key(3)
     settling = sampler.settled(begun(x), model, data, key, Settle(most=1))
     walk, trace = traced(
-        begun(x), model, data, jx.fold_key(key, 0), sampler.objective, sampler.pace, Whole(), 5
+        begun(x),
+        model,
+        data,
+        jx.fold_key(key, 0),
+        sampler.objective,
+        sampler.pace,
+        Whole(),
+        5,
+        Diagonal(),
     )
     assert int(settling.blocks) == 1
     np.testing.assert_allclose(leaves(settling.walk.point), leaves(walk.point), rtol=1e-12)
@@ -730,8 +779,8 @@ def test_a_cooling_stops_where_the_potential_is_no_number():
 
 def test_the_best_stage_is_kept_and_the_stages_since_counted():
     model, x, data = scene(2, 3, False)
-    stage = Stage(1.0, model, data, Settling.at(begun(x)), 0)
-    other = Stage(0.5, model, data, Settling.at(begun(x)), 0)
+    stage = Stage(1.0, model, data, Settling.at(begun(x)), 0, Pace())
+    other = Stage(0.5, model, data, Settling.at(begun(x)), 0, Pace())
     best = Best.none()
     assert not best.spent(1)
     best = best.given(stage, 3.0)
@@ -740,3 +789,213 @@ def test_the_best_stage_is_kept_and_the_stages_since_counted():
     assert best.stage is stage and best.score == 3.0 and best.worse == 2
     assert best.spent(2) and not best.spent(3)
     assert best.given(other, 2.0).stage is other
+
+
+# ---------------------------------------------------------------------- the metric in blocks
+def both_metrics(affine, terms=None):
+    terms = terms or PriorTerms(prior=0.7, dirichlet=1.3)
+    model, x, data = scene(2, 3, affine)
+    found = expected(x, model, data, Whole())
+    return (
+        (model, x, data, terms),
+        Diagonal().at(x, model, found, data, terms),
+        Blocks().at(x, model, found, data, terms),
+    )
+
+
+def test_for_shifts_the_blocks_are_the_diagonal_metric():
+    """A row of a shift is one coordinate: the two metrics are the same."""
+    (_, x, _, _), diagonal, blocks = both_metrics(False)
+    xi = Cotangent(scattered(jx.key(9), 2, 3, False).value)
+    np.testing.assert_allclose(leaves(blocks.sharp(xi)), leaves(diagonal.sharp(xi)), rtol=1e-10)
+    np.testing.assert_allclose(leaves(blocks.cometric()), leaves(diagonal.cometric()), rtol=1e-10)
+    np.testing.assert_allclose(
+        leaves(blocks.divergence()), leaves(diagonal.divergence()), rtol=1e-8, atol=1e-14
+    )
+
+
+def blocks_of(model, x, data, terms, level):
+    """``G`` of every row of the atoms of ``level``, from the shares of every path."""
+    found = expected(x, model, data, Whole())
+    seen = seen_by_levels(x, model, found, data)[level]
+    atoms = x.value.levels[level].atoms
+    held = seen.through.of_rows(seen.along, atoms.factors(seen.inputs))
+    return held + terms.prior * DIMENSION * jnp.eye(held.shape[-1])
+
+
+def test_the_diagonal_of_a_block_is_the_diagonal_metric():
+    (model, x, data, terms), diagonal, _ = both_metrics(True)
+    for level, its in x.value.levels.items():
+        held = jnp.diagonal(blocks_of(model, x, data, terms, level), axis1=-2, axis2=-1)
+        np.testing.assert_allclose(
+            leaves(its.atoms.of_rows(held)), leaves(diagonal.weight.levels[level].atoms), rtol=1e-10
+        )
+
+
+def test_the_maps_of_the_blocks_are_those_of_their_matrices():
+    """``sharp`` is the product by ``G⁻¹``, ``cometric`` its diagonal, and ``noise`` has its
+    covariance; the logits are as in the diagonal metric."""
+    (model, x, data, terms), diagonal, blocks = both_metrics(True)
+    xi = Cotangent(scattered(jx.key(9), 2, 3, True).value)
+    risen = blocks.sharp(xi).value
+    for level in (LevelIdx(0), LevelIdx(1)):
+        exact = jnp.linalg.inv(blocks_of(model, x, data, terms, level))
+        np.testing.assert_allclose(
+            risen.levels[level].atoms.rows(),
+            jnp.einsum("qipr,qir->qip", exact, xi.value.levels[level].atoms.rows()),
+            rtol=1e-8,
+        )
+        np.testing.assert_allclose(
+            blocks.cometric().levels[level].atoms.rows(),
+            jnp.diagonal(exact, axis1=-2, axis2=-1),
+            rtol=1e-8,
+        )
+        root = blocks.levels[level].rows.root
+        np.testing.assert_allclose(root @ jnp.swapaxes(root, -1, -2), exact, rtol=1e-7, atol=1e-12)
+        np.testing.assert_allclose(
+            risen.levels[level].logits.value,
+            diagonal.sharp(xi).value.levels[level].logits.value,
+            rtol=1e-10,
+        )
+
+
+@RULES
+def test_the_divergence_of_the_blocks_is_that_of_their_inverse(affine):
+    """``div G⁻¹`` in closed form against the partials of ``G⁻¹`` by automatic
+    differentiation, the shares of every path moving with the atoms."""
+    (model, x, data, terms), _, blocks = both_metrics(affine)
+    for level, its in x.value.levels.items():
+        rows = its.atoms.rows()
+
+        def inverse(moved, level=level, its=its):
+            atoms = its.atoms.of_rows(moved)
+            levels = tuple(
+                Level(atoms, other.logits) if at == level else other
+                for at, other in x.value.levels.items()
+            )
+            return jnp.linalg.inv(blocks_of(model, Point(Coordinates(levels)), data, terms, level))
+
+        partials = jax.jacfwd(inverse)(rows)  # (Q, d, P, P, Q, d, P)
+        exact = jnp.einsum("qiprqir->qip", partials)
+        np.testing.assert_allclose(
+            blocks.divergence().value.levels[level].atoms.rows(), exact, rtol=1e-6, atol=1e-12
+        )
+
+
+@RULES
+def test_a_step_in_blocks_without_noise_is_the_one_written_out(affine):
+    (model, x, data, terms), _, blocks = both_metrics(affine)
+    objective, pace = Objective(terms), Pace(caution=0.2, noise=0.0)
+    found = expected(x, model, data, Whole())
+    xi = differential(lambda held: objective(held, model, found, data), x)[1]
+    new, _ = stepped(begun(x), model, data, jx.key(0), objective, pace, Whole(), Blocks())
+    moved = retracted(x + Tangent((-0.2) * blocks.sharp(xi).value))
+    np.testing.assert_allclose(leaves(new.point), leaves(moved), rtol=1e-8, atol=1e-11)
+
+
+def test_a_settling_takes_its_steps_in_the_metric_of_its_sampler():
+    model, x, data = scene(2, 3, True)
+    pace = Pace(caution=jnp.asarray(0.1), noise=jnp.asarray(1.0))
+    sampler = Sampler(Objective(), pace, Whole(), 5, Blocks())
+    settled = jax.jit(lambda walk, key: sampler.settled(walk, model, data, key, Settle(most=2)))
+    settling = settled(begun(x), jx.key(3))
+    assert int(settling.blocks) == 2 and bool(settling.finite)
+    assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in jx.tree_leaves(settling.walk.point))
+
+
+# --------------------------------------------------------------------------- the stiffness
+@pytest.mark.parametrize("fisher", [Diagonal(), Blocks()])
+def test_the_stiffest_direction_is_that_of_the_whole_matrices(fisher):
+    """The largest ``λ`` with ``H v = λ G v``, from as many products as there are coordinates,
+    is that of ``G⁻¹ H`` written out: ``H`` the Hessian of ``F`` on the paths of the E-step,
+    ``G⁻¹`` the metric's ``sharp`` of every coordinate."""
+    model, x, data = scene(2, 3, True)
+    objective = Objective(PriorTerms())
+    found = expected(x, model, data, Whole())
+    flat, shaped = jx.ravel(x.value)
+
+    def potential(vector):
+        held = shaped(vector)
+        listed = jx.logsumexp_last(model.log_joint(held, found.paths, data))
+        return -jnp.sum(listed) - objective.log_priors(held)
+
+    metric = fisher.at(x, model, found, data, objective.priors)
+    risen = jx.vmap(lambda xi: jx.ravel(metric.sharp(Cotangent(shaped(xi))).value)[0])
+    inverse = np.asarray(risen(jx.eye(flat.shape[0], flat.dtype)))
+    exact = np.max(np.linalg.eigvals(inverse @ np.asarray(jx.hessian(potential, flat))).real)
+    seen = stiffest(x, model, found, data, objective, fisher, jx.key(5), flat.shape[0])
+    np.testing.assert_allclose(seen, exact, rtol=1e-6)
+    few = stiffest(x, model, found, data, objective, fisher, jx.key(5), 12)
+    assert 0.8 * exact < float(few) <= exact * (1 + 1e-9)
+
+
+def test_a_stride_gives_every_temperature_its_pace_and_its_time():
+    """``c = κ · 2 / λ`` and no more than the most; whole blocks that take the time; and a
+    cooling with a stride takes those blocks at every temperature, at the pace it reports."""
+    stride = Stride(share=0.5, most=0.3, time=1.0, products=6)
+    assert float(stride.pace(10.0, 1.0).caution) == 0.1
+    assert float(stride.pace(1.0, 1.0).caution) == 0.3 == float(stride.pace(-1.0, 1.0).caution)
+    assert stride.blocks(Pace(0.1), 5, 9) == 2 and stride.blocks(Pace(0.3), 5, 9) == 1
+    assert stride.blocks(Pace(0.001), 5, 9) == 9
+    model, x, data = scene(2, 3, True)
+    stages = list(
+        annealed(
+            sampler_of(1.0),
+            begun(x),
+            model,
+            Heated(data, None, 0.0),
+            Cooling(VARIANCE, VARIANCE / 2.0, 0.25),
+            Settle(),
+            jx.key(2),
+            stride,
+        )
+    )
+    for stage in stages:
+        caution = float(stage.pace.caution)
+        assert 0.0 < caution <= 0.3
+        assert int(stage.settling.blocks) == stride.blocks(stage.pace, 5, 200)
+
+
+@pytest.mark.skipif(
+    jax.default_backend() == "cpu",
+    reason="small float32 matrix products crash the CPU backend of this jaxlib (SIGFPE)",
+)
+def test_a_block_far_larger_than_its_floor_is_inverted_in_single_precision():
+    """Scores ``10⁵`` in five directions of a block of six and nothing in the sixth, with
+    the floor 7: ``G`` is ``10¹⁰`` to 7.  In single precision ``G⁻¹`` of a covector of the
+    span of the scores, and a draw of the noise, are those of double precision to a part in a
+    hundred of their length in ``G``; so is the inverse the divergence is given."""
+    rng = np.random.default_rng(0)
+    span = np.linalg.qr(rng.normal(size=(6, 6)))[0][:, :5]
+    scores = 1e5 * (rng.normal(size=(60, 5)) * np.array([1.0, 0.5, 0.3, 0.1, 0.05])) @ span.T
+    xi = scores.T @ rng.normal(size=60)
+    standard = rng.normal(size=6)
+
+    def parts(dtype):
+        held = []
+        metric = BlockMetric.of(
+            jnp.asarray(scores, dtype), 7.0, lambda inverse: held.append(inverse) or inverse[..., 0]
+        )
+        risen = metric.sharp(Cotangent(jnp.asarray(xi, dtype))).value
+        drawn = jx.einsum("pk,k->p", metric.root, jnp.asarray(standard, dtype))
+        assert risen.dtype == dtype
+        return (np.asarray(v, np.float64) for v in (risen, metric.root, held[0], drawn))
+
+    # full single precision in the products, as the fits (``clean``): the GPU's default is coarser
+    with jax.default_matmul_precision("highest"):
+        form = scores.T @ scores + 7.0 * np.eye(6)
+        risen, root, resolved, _ = parts(jnp.float64)
+        np.testing.assert_allclose(form @ risen, xi, rtol=1e-8)
+        np.testing.assert_allclose(form @ root @ root.T, np.eye(6), atol=1e-4)
+        single, single_root, single_resolved, _ = parts(jnp.float32)
+        off = single - risen
+        assert off @ form @ off < 1e-4 * (risen @ form @ risen)
+        # a draw of the noise costs tr(Rᵀ G R) = 6 in G, also with the root of single precision
+        assert abs(np.trace(single_root.T @ form @ single_root) - 6.0) < 0.06
+        # on the span of the scores the inverse the divergence is given is G⁻¹, to a part in ten
+        # in single precision (4% measured, along the weakest of the directions of the scores)
+        exact = span.T @ resolved @ span
+        np.testing.assert_allclose(
+            span.T @ single_resolved @ span, exact, rtol=0, atol=0.1 * np.abs(exact).max()
+        )
+        np.testing.assert_allclose(exact, np.linalg.inv(span.T @ form @ span), rtol=1e-6)
