@@ -3,7 +3,7 @@
 **The space.**  The walk moves one point of a Euclidean space.  Its ``Coordinates``
 (``langevin.euclidean``) are, for every level, the atoms (``Shifts`` or ``AffineMaps``) and the
 ``Logits`` of their weights.  Three objects have such coordinates and are three types
-(``clear.geometry``),
+(``langevin.geometry``),
 
     x   Point[Coordinates]       where the walk is
     u   Tangent[Coordinates]     a move of it: the drift, the noise, a step
@@ -33,15 +33,15 @@ import jax.numpy as jnp
 from jax import Array
 from jaxtyping import PRNGKeyArray
 
-from clear import jx
-from clear.geometry import Frozen, Point, Tangent
-from clear.jx import Scalar
-from clear.metric import differential
+from langevin import jx
 from langevin.euclidean import LEAST_LOGIT, Coordinates, Level, Logits
 from langevin.expectation import Expected, expected
+from langevin.geometry import Frozen, Point, Tangent
+from langevin.jx import Scalar
 from langevin.metric import Fisher
 from langevin.model import Model
 from langevin.objective import Objective
+from langevin.riemannian import differential
 from langevin.search import PathSearch
 
 __all__ = [

@@ -22,11 +22,11 @@ import jax.numpy as jnp
 from jax import Array
 from jaxtyping import PRNGKeyArray
 
-from clear import jx
-from clear.geometry import Cotangent, Point
-from clear.jx import Scalar
+from langevin import jx
 from langevin.euclidean import Coordinates
 from langevin.expectation import Expected
+from langevin.geometry import Cotangent, Point
+from langevin.jx import Scalar
 from langevin.metric import Fisher
 from langevin.model import Model
 from langevin.objective import Objective

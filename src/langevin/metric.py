@@ -1,4 +1,4 @@
-"""The metric of the walk at a point: diagonal (``DiagonalMetric`` of ``clear.metric``), the
+"""The metric of the walk at a point: diagonal (``DiagonalMetric`` of ``langevin.riemannian``), the
 sum of two forms, that of the priors (``PriorTerms.form``) and that of the data
 (``empirical_fisher``): for every coordinate the sum over the data of the squares of the
 partials of ``log p(y_n)`` in it,
@@ -50,14 +50,14 @@ import jax.numpy as jnp
 from jax import Array
 from jaxtyping import PRNGKeyArray
 
-from clear import jx
-from clear.geometry import Cotangent, Frozen, Point, Tangent
-from clear.metric import BlockMetric, Derivatives, DiagonalForm, DiagonalMetric
+from langevin import jx
 from langevin.euclidean import Atoms, Coordinates, Level, Logits
 from langevin.expectation import Expected
+from langevin.geometry import Cotangent, Frozen, Point, Tangent
 from langevin.index import AtomIdx, LevelIdx, PerLevel
 from langevin.model import Model
 from langevin.objective import PriorTerms
+from langevin.riemannian import BlockMetric, Derivatives, DiagonalForm, DiagonalMetric
 
 __all__ = [
     "BlockedMetric",

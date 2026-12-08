@@ -30,10 +30,10 @@ import numpy.typing as npt
 from jax import Array
 from jaxtyping import PRNGKeyArray
 
-from clear import jx
-from clear.jx import Scalar
-from clear.metric import Derivatives
+from langevin import jx
+from langevin.jx import Scalar
 from langevin.observation import Observation
+from langevin.riemannian import Derivatives
 
 __all__ = ["Binomial", "Counts", "NegativeBinomial", "Poisson"]
 

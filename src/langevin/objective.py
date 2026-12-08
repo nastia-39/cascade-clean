@@ -14,13 +14,13 @@ import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
 
-from clear import jx
-from clear.geometry import Frozen, Point
-from clear.jx import Scalar
-from clear.metric import DiagonalForm
+from langevin import jx
 from langevin.euclidean import Coordinates, Level, Logits
 from langevin.expectation import Expected
+from langevin.geometry import Frozen, Point
+from langevin.jx import Scalar
 from langevin.model import Model
+from langevin.riemannian import DiagonalForm
 
 __all__ = ["Objective", "PriorTerms"]
 

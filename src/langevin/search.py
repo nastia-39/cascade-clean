@@ -15,9 +15,9 @@ import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
 
-from clear import jx
-from clear.geometry import Frozen
+from langevin import jx
 from langevin.euclidean import Coordinates
+from langevin.geometry import Frozen
 from langevin.index import Paths
 from langevin.model import Model
 

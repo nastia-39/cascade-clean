@@ -14,10 +14,13 @@ not silenced where it is used.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Sequence
 from typing import Any
 
-import jax
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")  # before JAX takes the GPU
+
+import jax  # noqa: E402
 import jax.flatten_util
 import jax.numpy as jnp
 from jax import Array
@@ -38,12 +41,9 @@ __all__ = [
     "einsum",
     "epsilon",
     "eye",
-    "flatnonzero",
     "fold_key",
     "gamma",
-    "grid",
     "inverse",
-    "jacobian",
     "hessian",
     "jvp",
     "key",
@@ -53,43 +53,35 @@ __all__ = [
     "log_sigmoid",
     "logsumexp",
     "logsumexp_last",
-    "lower_triangle",
-    "lstsq",
     "normal",
     "ones",
-    "pad_rows",
     "poisson",
     "ravel",
     "scan",
     "segment_sum",
     "sigmoid",
-    "singular",
-    "solve",
     "solve_triangular",
-    "sorted_places",
     "split_key",
-    "stop_gradient",
-    "top",
     "tiny",
     "tree_add",
-    "tree_index",
     "tree_leaves",
     "tree_map",
-    "tree_put",
     "tree_scale",
     "tree_vdot",
-    "tree_where",
     "tree_zeros_like",
     "uniform",
-    "unique_rows",
     "value_and_grad",
-    "vjp",
     "vmap",
     "while_loop",
     "xlog1py",
     "xlogy",
     "zeros",
 ]
+
+# Numerical only: by default the GPU multiplies float32 matrices with a 10-bit mantissa
+# (TensorFloat-32, relative error 2e-4 measured here), coarser than the noise of the data.
+# Full float32 everywhere.
+jax.config.update("jax_default_matmul_precision", "highest")
 
 type Scalar = Float[Array, ""]
 """A 0-d floating-point array: a log density, a scale, a variance."""
@@ -111,30 +103,14 @@ def value_and_grad[P](f: Callable[[P], Scalar]) -> Callable[[P], tuple[Scalar, P
     return jax.value_and_grad(f)
 
 
-def stop_gradient[P](x: P) -> P:
-    """``x`` as a constant: no derivative is taken through it."""
-    return jax.lax.stop_gradient(x)
-
-
 def jvp[P, R](f: Callable[[P], R], x: P, dx: P) -> tuple[R, R]:
     """Forward mode: ``(f(x), df(x)[dx])`` for a velocity ``dx`` shaped like ``x``."""
     return jax.jvp(f, (x,), (dx,))
 
 
-def jacobian(f: Callable[[Array], Array], x: Array) -> Array:
-    """``∂f / ∂x`` at ``x`` for a map between arrays, by forward mode: ``f(x).shape + x.shape``."""
-    return jax.jacfwd(f)(x)
-
-
 def hessian(f: Callable[[Array], Scalar], x: Array) -> Array:
     """``∂²f / ∂x ∂x`` at a vector ``x``, forward mode over reverse: ``(n, n)``."""
     return jax.hessian(f)(x)
-
-
-def vjp[P, R](f: Callable[[P], R], x: P) -> tuple[R, Callable[[R], P]]:
-    """Reverse mode: ``(f(x), ξ ↦ df(x)ᵀ ξ)`` for a covector ``ξ`` shaped like ``f(x)``."""
-    value, pullback = jax.vjp(f, x)
-    return value, lambda xi: pullback(xi)[0]
 
 
 def while_loop[C](proceed: Callable[[C], Array | bool], step: Callable[[C], C], init: C) -> C:
@@ -154,11 +130,6 @@ def tree_leaves(tree: object) -> list[Array]:
     return jax.tree.leaves(tree)
 
 
-def tree_index[T](batch: T, index: int | Array) -> T:
-    """One element of a batched pytree: ``index`` on the leading axis of every leaf."""
-    return jax.tree.map(lambda leaf: leaf[index], batch)
-
-
 def tree_map[T](f: Callable[[Array], Array], tree: T) -> T:
     """``f`` applied to every leaf."""
     return jax.tree.map(f, tree)
@@ -167,12 +138,6 @@ def tree_map[T](f: Callable[[Array], Array], tree: T) -> T:
 def tree_pair[T](f: Callable[[Array, Array], Array], a: T, b: T) -> T:
     """``f`` applied to every pair of leaves of two pytrees of one structure."""
     return jax.tree.map(f, a, b)
-
-
-def tree_put[T](batch: T, index: int | Array, element: T) -> T:
-    """A batched pytree with one element replaced: ``element`` at ``index`` on the leading
-    axis of every leaf."""
-    return jax.tree.map(lambda leaf, new: leaf.at[index].set(new), batch, element)
 
 
 def tree_zeros_like[T](tree: T) -> T:
@@ -193,11 +158,6 @@ def tree_scale[T](c: float | Array, tree: T) -> T:
 def tree_vdot(a: object, b: object) -> Scalar:
     """The sum of the leaf-wise inner products of two pytrees of the same structure."""
     return sum(tree_leaves(jax.tree.map(jnp.vdot, a, b)), start=jnp.zeros(()))
-
-
-def tree_where[T](flag: Array | bool, a: T, b: T) -> T:
-    """Leaf-wise: ``a`` where ``flag`` holds (one boolean), else ``b``."""
-    return jax.tree.map(lambda x, y: jnp.where(flag, x, y), a, b)
 
 
 def compiled[F: Callable[..., object]](function: F) -> F:
@@ -239,26 +199,9 @@ def top_k(a: Array, k: int) -> tuple[Array, Array]:
     return values, places
 
 
-def pad_rows(a: Array, rows: int) -> Array:
-    """``a`` ``(m, n)`` with ``rows`` rows of zeros after its own."""
-    return jnp.pad(a, ((0, rows), (0, 0)))
-
-
 def eye(n: int, dtype: DTypeLike = None) -> Array:
     """``jnp.eye``."""
     return jnp.eye(n, dtype=dtype)
-
-
-def lstsq(a: Array, b: Array) -> Array:
-    """The least-squares solution of ``a x = b`` of smallest norm."""
-    return jnp.linalg.lstsq(a, b)[0]
-
-
-def singular(a: Array) -> tuple[Array, Array]:
-    """The singular values (descending) and the right singular vectors (as rows) of ``a``
-    ``(m, n)`` with ``m ≥ n``, by way of its triangular factor."""
-    _, values, vectors = jnp.linalg.svd(jnp.linalg.qr(a, mode="r"), full_matrices=False)
-    return values, vectors
 
 
 def epsilon(dtype: DTypeLike) -> float:
@@ -271,11 +214,6 @@ def tiny(dtype: DTypeLike) -> float:
     return float(jnp.finfo(dtype).tiny)
 
 
-def sorted_places(keys: Array) -> Array:
-    """The places of the entries of ``keys`` ``(n,)`` in rising order."""
-    return jnp.argsort(keys)
-
-
 def einsum(subscripts: str, *operands: Array) -> Array:
     """``jnp.einsum`` with its subscripts as a string."""
     return jnp.einsum(subscripts, *operands)
@@ -284,40 +222,6 @@ def einsum(subscripts: str, *operands: Array) -> Array:
 def segment_sum(data: Array, segments: Array, count: int) -> Array:
     """``(count, …)``: the rows of ``data`` summed by their entry of ``segments``."""
     return jax.ops.segment_sum(data, segments, count)
-
-
-def grid(sizes: Sequence[int]) -> Array:
-    """``(Π sizes, len(sizes))`` integers: every tuple ``(k_1, …, k_L)`` with ``k_l < sizes_l``,
-    the last entry changing fastest."""
-    return jnp.stack(jnp.meshgrid(*[jnp.arange(n) for n in sizes], indexing="ij"), -1).reshape(
-        -1, len(sizes)
-    )
-
-
-def top(values: Array, count: int) -> tuple[Array, Array]:
-    """Along the last axis: the ``count`` largest values, in falling order, and their places.
-    Of equal values the one that comes first is taken first."""
-    best, places = jax.lax.top_k(values, count)
-    return best, places
-
-
-def lower_triangle(n: int) -> Array:
-    """``(n, n)`` booleans: entry ``(i, j)`` holds where ``j < i``."""
-    return jnp.tril(jnp.ones((n, n), dtype=bool), k=-1)
-
-
-def flatnonzero(flags: Array) -> Array:
-    """The places where ``flags`` ``(n,)`` holds.  Their number is read from the values, so
-    this is not for compiled code."""
-    return jnp.flatnonzero(flags)
-
-
-def unique_rows(rows: Array) -> tuple[Array, Array]:
-    """For integers ``(n, k)``: the place of the first row of each kind ``(kinds,)``, and the
-    kind of every row ``(n,)``.  The number of kinds is read from the values, so this is not
-    for compiled code."""
-    _, first, kind = jnp.unique(rows, axis=0, return_index=True, return_inverse=True)
-    return first, kind.reshape(-1)
 
 
 def eigh(a: Array) -> tuple[Array, Array]:
@@ -329,11 +233,6 @@ def eigh(a: Array) -> tuple[Array, Array]:
 def diagonal(a: Array) -> Array:
     """The diagonal of a matrix."""
     return jnp.diagonal(a)
-
-
-def solve(a: Array, b: Array) -> Array:
-    """``a⁻¹ b`` for a square matrix ``a`` ``(n, n)`` and a vector ``b`` ``(n,)``."""
-    return jnp.linalg.solve(a, b)
 
 
 def inverse(a: Array) -> Array:

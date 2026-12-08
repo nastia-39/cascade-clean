@@ -12,7 +12,7 @@ and their products, a ``Level`` (the atoms of a level and their logits) and the 
 ``AtomIdx``.  The sizes of a space are static fields of its elements.
 
 These name spaces, not what a value means at a point: the same coordinates are those of a
-point, of a tangent and of a covector, which are told apart by ``clear.geometry``.
+point, of a tangent and of a covector, which are told apart by ``langevin.geometry``.
 
 The atoms are also the rule: ``φ(x; b) = b`` for a shift and ``φ(x; b, A) = b + A x`` for an
 affine map (``moves``), in ``x_{l+1} = x_l + s_l φ(x_l; θ)`` (CLAUDE.md §1).  Whatever
@@ -32,11 +32,11 @@ import jax.numpy as jnp
 from jax import Array
 from jaxtyping import PRNGKeyArray
 
-from clear import jx
-from clear.geometry import Frozen
-from clear.jx import Scalar
-from clear.metric import Derivatives, DiagonalForm
+from langevin import jx
+from langevin.geometry import Frozen
 from langevin.index import AtomIdx, PerLevel
+from langevin.jx import Scalar
+from langevin.riemannian import Derivatives, DiagonalForm
 
 __all__ = [
     "LEAST_LOGIT",

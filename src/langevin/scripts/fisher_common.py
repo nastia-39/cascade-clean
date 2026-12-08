@@ -31,11 +31,11 @@ import numpy as np
 from jax import Array
 from jaxtyping import PRNGKeyArray
 
-from clear import jx
-from clear.geometry import Cotangent, Frozen, Point, Tangent
+from langevin import jx
 from langevin.euclidean import AffineMaps, Coordinates, Level, Logits, Shifts
 from langevin.expectation import Expected
 from langevin.gaussian import Gaussian
+from langevin.geometry import Cotangent, Frozen, Point, Tangent
 from langevin.index import Paths
 from langevin.metric import Diagonal
 from langevin.model import Model

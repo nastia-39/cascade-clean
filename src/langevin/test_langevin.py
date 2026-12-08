@@ -15,15 +15,7 @@ import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
-from clear import jx  # noqa: E402
-from clear.geometry import Cotangent, Frozen, Point, Tangent  # noqa: E402
-from clear.metric import (  # noqa: E402
-    BlockMetric,
-    DiagonalForm,
-    DiagonalMetric,
-    differential,
-    pair,
-)
+from langevin import jx  # noqa: E402
 from langevin.annealing import (  # noqa: E402
     Best,
     Cooling,
@@ -45,6 +37,7 @@ from langevin.euclidean import (  # noqa: E402
 )
 from langevin.expectation import Expected, expected  # noqa: E402
 from langevin.gaussian import Gaussian  # noqa: E402
+from langevin.geometry import Cotangent, Frozen, Point, Tangent  # noqa: E402
 from langevin.index import AtomIdx, LevelIdx, Paths, PerLevel  # noqa: E402
 from langevin.metric import (  # noqa: E402
     Blocks,
@@ -54,6 +47,13 @@ from langevin.metric import (  # noqa: E402
 )
 from langevin.model import Model  # noqa: E402
 from langevin.objective import Objective, PriorTerms  # noqa: E402
+from langevin.riemannian import (  # noqa: E402
+    BlockMetric,
+    DiagonalForm,
+    DiagonalMetric,
+    differential,
+    pair,
+)
 from langevin.search import Beam, Whole  # noqa: E402
 from langevin.stiffness import stiffest  # noqa: E402
 from langevin.walk import (  # noqa: E402
@@ -982,7 +982,7 @@ def test_a_block_far_larger_than_its_floor_is_inverted_in_single_precision():
         assert risen.dtype == dtype
         return (np.asarray(v, np.float64) for v in (risen, metric.root, held[0], drawn))
 
-    # full single precision in the products, as the fits (``clean``): the GPU's default is coarser
+    # full single precision in the products, as the fits: the default of the GPU is coarser
     with jax.default_matmul_precision("highest"):
         form = scores.T @ scores + 7.0 * np.eye(6)
         risen, root, resolved, _ = parts(jnp.float64)

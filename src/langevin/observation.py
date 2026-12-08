@@ -45,9 +45,9 @@ import numpy.typing as npt
 from jax import Array
 from jaxtyping import PRNGKeyArray
 
-from clear.geometry import Frozen
-from clear.jx import Scalar
-from clear.metric import Derivatives
+from langevin.geometry import Frozen
+from langevin.jx import Scalar
+from langevin.riemannian import Derivatives
 
 __all__ = ["Observation"]
 

@@ -15,9 +15,9 @@ import numpy.typing as npt
 from jax import Array
 from jaxtyping import PRNGKeyArray
 
-from clear import jx
-from clear.metric import Derivatives
+from langevin import jx
 from langevin.observation import Observation
+from langevin.riemannian import Derivatives
 
 __all__ = ["Gamma"]
 

@@ -30,21 +30,19 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-sys.path[:0] = [".", ".."]
+sys.path[:0] = ["."]
 
-import clean  # noqa: F401  (full float32 matrix products on the GPU, no preallocation)
 import jax
 import jax.numpy as jnp
 import numpy as np
-from clean.scene import draw_shift
 
-from clear.geometry import Point
 from langevin.annealing import Best, Cooling, Heated, Sampler, Settle, Stage, Stride, annealed
 from langevin.counts import Binomial, NegativeBinomial, Poisson
 from langevin.euclidean import AffineMaps, Coordinates, Level, Logits, Shifts
 from langevin.expectation import expected
 from langevin.gamma import Gamma
 from langevin.gaussian import Gaussian
+from langevin.geometry import Point
 from langevin.metric import Blocks, Diagonal
 from langevin.model import Model
 from langevin.objective import Objective, PriorTerms
@@ -200,9 +198,27 @@ if not 0 < fitted <= depth:
     raise SystemExit("--levels is between 1 and the levels of the truth")
 
 
+def draw_shift(seed: int, ks: tuple[int, ...], d: int, sigma: float, n: int, held_count: int):
+    """A truth of the translation rule drawn from the prior (CLAUDE.md §1): atoms ``b``
+    ``(K_l, d, 1)`` with every coordinate ``N(0, 1/d)``, weights uniform on the simplex, and
+    ``n`` data plus ``held_count`` held-out data seen through Gaussian noise."""
+    rng = np.random.default_rng(seed)
+    atoms = [rng.normal(size=(k, d, 1)).astype(np.float32) / np.sqrt(d) for k in ks]
+    shares = [rng.dirichlet(np.ones(k)).astype(np.float32) for k in ks]
+
+    def sample(m: int) -> np.ndarray:
+        x = np.zeros((m, d))
+        for level, k in enumerate(ks):
+            taken = rng.choice(k, size=m, p=shares[level] / shares[level].sum())
+            x = x + scales[level] * atoms[level][taken][:, :, 0].astype(np.float64)
+        return (x + sigma * rng.normal(size=(m, d))).astype(np.float32)
+
+    return atoms, shares, sample(n), sample(held_count)
+
+
 def equal_scene(count: int, held_count: int):
-    """As ``clean.scene.draw_shift``, with the same atoms for a seed, but every atom of a level
-    with the same weight."""
+    """As ``draw_shift``, with the same atoms for a seed, but every atom of a level with the
+    same weight."""
     rng = np.random.default_rng(args.seed)
     wide = dimension + 1 if args.affine else 1  # [b A], or b alone
     atoms = [
@@ -257,7 +273,7 @@ elif not gaussian:
     raise SystemExit("a law that is no Gaussian goes with --equal-weights")
 else:
     thetas, weights, y, held = draw_shift(
-        args.seed, tuple(args.ks), dimension, scales, args.sigma, args.n, max(args.n // 4, 200)
+        args.seed, tuple(args.ks), dimension, args.sigma, args.n, max(args.n // 4, 200)
     )
 data, held_data = jnp.asarray(y), jnp.asarray(held)
 out = Path(args.out)
@@ -348,7 +364,7 @@ def weights_of(x) -> list[np.ndarray]:
 # ---------------------------------------------------------------------------- the recorder
 recorder = None
 if args.db:
-    from record_db import DbRecorder
+    from langevin.recorder import Recorder
 
     drawn = {
         "data": y,
@@ -381,36 +397,41 @@ if args.db:
             arrays[f"atoms_{level}"] = flat(its.atoms) * ratio
         return arrays
 
-    if args.experiment:
-        from anneal.db import Runs
-
-        book = Runs.default()
-        if book.experiment(args.experiment) is None:
-            book.create_experiment(
-                args.experiment, "Langevin dynamics of the atoms (cascade-clean, langevin.walk)",
-                "With a fixed number of unweighted atoms per level moved by Langevin dynamics under the "
-                "annealed objective, is the endpoint law recovered?",
-            )  # fmt: skip
-        book.close()
-    recorder = DbRecorder(args.db, None, args.n, dimension, scales, args.sigma if gaussian else math.sqrt(cold), list(args.ks), extra, args.experiment,
-                          args.label, drawn=drawn, group="affine" if args.affine else "translation", score=held_score, shown=shown)  # fmt: skip
-    spec = {
-        "priors": [
-            *([{"Gaussian": {"variance": 1.0 / dimension}}] if args.prior > 0 else []),
-            {"Langevin": {"noise": args.noise}},
-        ]
-    }
-    with recorder.db.conn:
-        recorder.db.conn.execute(
-            "UPDATE runs SET objective = ? WHERE id = ?",
-            (json.dumps(spec, sort_keys=True), recorder.run_id),
-        )
+    group = "affine" if args.affine else "translation"
+    recorder = Recorder(
+        args.db,
+        drawn,
+        {
+            "L": depth,
+            "k": args.ks[0] if len(set(args.ks)) == 1 else list(args.ks),
+            "rho": float(scales[1] / scales[0]) if depth > 1 else 0.5,
+            "d": dimension,
+            "n": args.n,
+            "sigma": args.sigma if gaussian else math.sqrt(cold),
+            "group": group,
+            "precision": "float32",
+            "algorithm": "cascade-clean",
+            **extra,
+        },
+        {
+            "priors": [
+                *([{"Gaussian": {"variance": 1.0 / dimension}}] if args.prior > 0 else []),
+                {"Langevin": {"noise": args.noise}},
+            ]
+        },
+        list(args.ks),
+        held_score,
+        shown,
+        lambda t: constant_at(judged(t)),
+        args.experiment,
+        args.label,
+    )
     print(f"recording to {recorder.db.path} as run {recorder.run_id}", flush=True)
 
 
 def as_state(model, x):
-    """What the recorder is given: every atom of the fit is in its support."""
-    return SimpleNamespace(model=model, point=x, on=[np.ones(args.atoms, bool)] * fitted)
+    """What the recorder is given."""
+    return SimpleNamespace(model=model, point=x)
 
 
 # ------------------------------------------------------------------------------- the walk
@@ -467,7 +488,6 @@ def report(stage: Stage) -> None:
     print(f"t {t:9.3g}  -ll/N {nll / args.n - constant:10.3f}  atoms holding data {holding}  spread {' '.join(f'{v:.2f}' for v in spread)}  heavy {' '.join(f'{v:.1f}' for v in heavy)}  "
           f"c {row['caution']:.3f} steps {blocks * args.steps:6d}{' ' if settled else '!'} tau {row['tau']:8.3f}  {row['time']:7.1f} s", flush=True)  # fmt: skip
     if recorder:
-        recorder.shown = None  # the support never changes: a snapshot at every temperature
         recorder.sink(row, as_state(model, walk.point))
 
 
@@ -496,7 +516,7 @@ try:
                 break
 except BaseException as err:  # a recorded run must not stay "running"
     if recorder:
-        recorder.db.finish(recorder.run_id, time.time() - began, repr(err) or type(err).__name__)
+        recorder.failed(repr(err) or type(err).__name__)
     raise
 assert latest is not None
 chosen = best.stage if stopped and best.stage is not None else latest

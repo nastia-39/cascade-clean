@@ -23,7 +23,7 @@ this reports
                       at fixed ``c`` and at the measured ``c = κ / ρ`` (one product by ``H``
                       a step), with the time of a step
 
-    python scripts/fisher_metric_study.py --d 8 --ks 8 8 8 --n 1000 --t 1e-3 --dense
+    python langevin/scripts/fisher_metric_study.py --d 8 --ks 8 8 8 --n 1000 --t 1e-3 --dense
     (from cascade-clean/src)
 """
 
@@ -31,7 +31,7 @@ import argparse
 import sys
 import time
 
-sys.path[:0] = [".", "scripts"]
+sys.path[:0] = [".", "langevin/scripts"]
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--d", type=int, default=8)
@@ -77,9 +77,9 @@ import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 from fisher_common import Gauss, Whole, drawn_scene, recorded_scene  # noqa: E402
 
-from clear import jx  # noqa: E402
-from clear.geometry import Cotangent  # noqa: E402
+from langevin import jx  # noqa: E402
 from langevin.expectation import expected  # noqa: E402
+from langevin.geometry import Cotangent  # noqa: E402
 from langevin.metric import Blocks, Diagonal  # noqa: E402
 from langevin.objective import Objective, PriorTerms  # noqa: E402
 from langevin.search import Beam  # noqa: E402

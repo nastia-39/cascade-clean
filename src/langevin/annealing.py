@@ -35,10 +35,10 @@ import jax.numpy as jnp
 from jax import Array
 from jaxtyping import PRNGKeyArray
 
-from clear import jx
-from clear.geometry import Frozen
-from clear.jx import Scalar
+from langevin import jx
 from langevin.expectation import expected
+from langevin.geometry import Frozen
+from langevin.jx import Scalar
 from langevin.metric import Diagonal, Fisher
 from langevin.model import Model
 from langevin.objective import Objective

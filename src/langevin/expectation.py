@@ -11,9 +11,9 @@ from __future__ import annotations
 import jax.numpy as jnp
 from jax import Array
 
-from clear import jx
-from clear.geometry import Frozen, Point
+from langevin import jx
 from langevin.euclidean import Coordinates
+from langevin.geometry import Frozen, Point
 from langevin.index import Paths
 from langevin.model import Model
 from langevin.search import PathSearch

@@ -11,14 +11,14 @@ import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
-from clear import jx  # noqa: E402
-from clear.geometry import Point  # noqa: E402
+from langevin import jx  # noqa: E402
 from langevin.annealing import Heated  # noqa: E402
 from langevin.counts import Binomial, NegativeBinomial, Poisson  # noqa: E402
 from langevin.euclidean import Coordinates, Level, Logits  # noqa: E402
 from langevin.expectation import expected  # noqa: E402
 from langevin.gamma import Gamma  # noqa: E402
 from langevin.gaussian import Gaussian  # noqa: E402
+from langevin.geometry import Point  # noqa: E402
 from langevin.index import Paths  # noqa: E402
 from langevin.metric import empirical_fisher  # noqa: E402
 from langevin.model import Model  # noqa: E402

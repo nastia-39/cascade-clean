@@ -10,8 +10,8 @@ so the distance has a floor that no fit of the endpoints can go below: the weigh
 from N data.  The floor reported with it is the same distance for the true endpoints with level
 weights counted from the training data; a ratio of 1 is as good as knowing the endpoints.
 
-    python transport.py <run id> ...      score recorded runs and store the result in the runs database
-    python transport.py --all             every finished run small enough to enumerate
+    python langevin/transport.py <run id> ...      score recorded runs and store the result in the runs database
+    python langevin/transport.py --all         every finished run small enough to enumerate
 """
 
 from __future__ import annotations
@@ -26,7 +26,9 @@ from scipy.optimize import linprog
 MAX_PAIRS = 1_500_000  # fitted endpoints times true endpoints: the size of the programme
 
 
-def endpoints(levels: list[tuple[np.ndarray, np.ndarray]], scales: np.ndarray, d: int) -> tuple[np.ndarray, np.ndarray]:
+def endpoints(
+    levels: list[tuple[np.ndarray, np.ndarray]], scales: np.ndarray, d: int
+) -> tuple[np.ndarray, np.ndarray]:
     """Every endpoint and its weight.  ``levels``: per level ``(weights, atoms)`` with atoms as
     ``(b, vec A)`` row-major, or ``b`` alone for the translation rule; off-support atoms have
     weight 0 and are dropped."""
@@ -35,7 +37,11 @@ def endpoints(levels: list[tuple[np.ndarray, np.ndarray]], scales: np.ndarray, d
         keep = np.asarray(w) > 0
         w, a = np.asarray(w, float)[keep], np.asarray(a, float)[keep]
         b = a[:, :d]
-        step = b[None] if a.shape[1] == d else b[None] + np.einsum("kij,pj->pki", a[:, d:].reshape(-1, d, d), x)
+        step = (
+            b[None]
+            if a.shape[1] == d
+            else b[None] + np.einsum("kij,pj->pki", a[:, d:].reshape(-1, d, d), x)
+        )
         x = (x[:, None] + s * step).reshape(-1, d)
         pi = (pi[:, None] * (w / w.sum())[None]).reshape(-1)
     return x, pi
@@ -44,7 +50,12 @@ def endpoints(levels: list[tuple[np.ndarray, np.ndarray]], scales: np.ndarray, d
 def counted(xt: np.ndarray, ks: list[int], y: np.ndarray) -> np.ndarray:
     """Path weights as products of level weights counted from the data, each datum given to its
     nearest true endpoint."""
-    near = np.concatenate([np.argmin(((c[:, None] - xt[None]) ** 2).sum(-1), 1) for c in np.array_split(y, max(1, len(y) * len(xt) // 2_000_000))])
+    near = np.concatenate(
+        [
+            np.argmin(((c[:, None] - xt[None]) ** 2).sum(-1), 1)
+            for c in np.array_split(y, max(1, len(y) * len(xt) // 2_000_000))
+        ]
+    )
     idx = np.stack(np.unravel_index(near, ks), 1)
     pi = np.ones(1)
     for i, k in enumerate(ks):
@@ -91,7 +102,10 @@ def score_run(db, run_id: str) -> tuple[float, float] | None:
     if run is None or not (folder / "scene.npz").exists() or not (folder / "final.npz").exists():
         return None
     params = run["params"]
-    if params.get("start") == "ones" or params.get("group", "translation") not in ("translation", "affine"):
+    if params.get("start") == "ones" or params.get("group", "translation") not in (
+        "translation",
+        "affine",
+    ):
         return None
     scene, final = np.load(folder / "scene.npz"), np.load(folder / "final.npz")
     d = int(scene["data"].shape[1])
@@ -105,7 +119,7 @@ def score_run(db, run_id: str) -> tuple[float, float] | None:
 
 
 if __name__ == "__main__":
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "cascade" / "src"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cascade" / "src"))
     from anneal.db import Runs
 
     db = Runs.default()
@@ -119,4 +133,10 @@ if __name__ == "__main__":
             out = None
             print(rid, "failed:", repr(err)[:100], flush=True)
             continue
-        print(rid, "not scored" if out is None else f"W2 {out[0]:.5g}, floor {out[1]:.5g}, ratio {out[0] / out[1]:.3f}", flush=True)
+        print(
+            rid,
+            "not scored"
+            if out is None
+            else f"W2 {out[0]:.5g}, floor {out[1]:.5g}, ratio {out[0] / out[1]:.3f}",
+            flush=True,
+        )

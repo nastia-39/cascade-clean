@@ -17,7 +17,7 @@ taken in each (``x ← R(x − c (dF)^#)``, the E-step found anew before each), 
 The point is the truth with its atoms moved (the default), or a snapshot of a recorded run
 (``--snapshot``, with ``--scene`` the ``scene.npz`` beside it and ``--t`` its temperature).
 
-    python scripts/fisher_metric_comparison.py --d 8 --ks 8 8 8 --n 1000 --t 1e-3
+    python langevin/scripts/fisher_metric_comparison.py --d 8 --ks 8 8 8 --n 1000 --t 1e-3
     (from cascade-clean/src)
 """
 
@@ -60,16 +60,16 @@ import equinox as eqx  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 
-from clear import jx  # noqa: E402
-from clear.geometry import Cotangent, Frozen, Point, Tangent  # noqa: E402
-from clear.metric import differential  # noqa: E402
+from langevin import jx  # noqa: E402
 from langevin.euclidean import AffineMaps, Coordinates, Level, Logits, Shifts  # noqa: E402
 from langevin.expectation import expected  # noqa: E402
 from langevin.gaussian import Gaussian  # noqa: E402
+from langevin.geometry import Cotangent, Frozen, Point, Tangent  # noqa: E402
 from langevin.index import Paths  # noqa: E402
 from langevin.metric import Blocks, Diagonal  # noqa: E402
 from langevin.model import Model  # noqa: E402
 from langevin.objective import Objective, PriorTerms  # noqa: E402
+from langevin.riemannian import differential  # noqa: E402
 from langevin.search import Beam  # noqa: E402
 from langevin.walk import Pace, begun, moved  # noqa: E402
 

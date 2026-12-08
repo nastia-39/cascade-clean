@@ -14,11 +14,11 @@ from itertools import accumulate
 import equinox as eqx
 from jax import Array
 
-from clear import jx
-from clear.geometry import Frozen
-from clear.jx import Scalar
+from langevin import jx
 from langevin.euclidean import Coordinates, Level
+from langevin.geometry import Frozen
 from langevin.index import LevelIdx, Paths, PerLevel
+from langevin.jx import Scalar
 from langevin.observation import Observation
 
 __all__ = ["Model", "States"]

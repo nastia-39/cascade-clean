@@ -24,8 +24,8 @@ from typing import NewType
 import equinox as eqx
 from jax import Array
 
-from clear import jx
-from clear.geometry import Frozen
+from langevin import jx
+from langevin.geometry import Frozen
 
 __all__ = ["AtomIdx", "LevelIdx", "Paths", "PerLevel"]
 

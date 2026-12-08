@@ -1,6 +1,6 @@
 """Langevin dynamics of the atoms and the weights of a cascade with a fixed support: a
 variation of the clean room's algorithm, not part of its derivation (``CLAUDE.md`` §4 and
-``ALGORITHM.md`` describe the algorithm; ``LANGEVIN.md`` describes this one).
+``ALGORITHM.md`` describe that algorithm; ``LANGEVIN.md`` describes this one).
 
     index          what levels and atoms are numbered by, and the structures so numbered
     euclidean      the coordinates of a point, and the rule ``φ``
@@ -19,4 +19,20 @@ variation of the clean room's algorithm, not part of its derivation (``CLAUDE.md
     annealing      a fit: the walk settled at every ``t`` of a cooling
     run            a fit of a drawn scene, scored and recorded
 
-``test_langevin.py`` and ``test_observation.py`` hold the checks."""
+    stiffness      how stiff the function is at a point: what bounds the step
+    recorder       a fit written to the runs database, for the dashboard
+    transport      the transport distance of a recorded fit from the truth
+
+and beneath them
+
+    jx             the typed boundary to JAX
+    geometry       points, tangents and covectors as three types
+    riemannian     a metric at a point, diagonal or in blocks
+
+``test_langevin.py`` and ``test_observation.py`` hold the checks; ``scripts`` holds the
+studies of the metric.
+
+**Numerical only.**  The products of float32 matrices are set to full precision, and the
+memory of the GPU is not taken ahead of its use, wherever this package is imported
+(``langevin.jx``).
+"""
