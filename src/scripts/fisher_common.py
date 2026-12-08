@@ -35,6 +35,7 @@ from clear import jx
 from clear.geometry import Cotangent, Frozen, Point, Tangent
 from langevin.euclidean import AffineMaps, Coordinates, Level, Logits, Shifts
 from langevin.expectation import Expected
+from langevin.gaussian import Gaussian
 from langevin.index import Paths
 from langevin.metric import Diagonal
 from langevin.model import Model
@@ -88,7 +89,11 @@ def recorded_scene(
         return Level(Shifts(b) if index == 0 else AffineMaps(b, turns), logits)
 
     levels = tuple(level(index) for index in range(len(scales)))
-    return Model(jnp.asarray(scales, real), jnp.asarray(t, real)), Point(Coordinates(levels)), data
+    return (
+        Model(jnp.asarray(scales, real), Gaussian(jnp.asarray(t, real))),
+        Point(Coordinates(levels)),
+        data,
+    )
 
 
 # ----------------------------------------------------------------------- the whole metric
@@ -219,7 +224,7 @@ class Gauss(Frozen):
                 jx.zeros((size, size), flat.dtype),
                 (split(found.paths.value), split(found.shares)),
             )[0]
-            / model.variance
+            / model.seen.temperature
         )
         diagonal = jx.ravel(Diagonal().at(x, model, found, batch, priors).weight)[0]
         prior = jx.ravel(priors.form(x).weight)[0]

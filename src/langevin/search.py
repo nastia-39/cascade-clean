@@ -41,15 +41,17 @@ class Beam(Frozen):
 
         After level ``l`` there are ``Q_0 ⋯ Q_l`` prefixes, and the ``min(W, Q_0 ⋯ Q_l)`` best
         are kept: every one kept is a prefix, at every level.  A prefix that has reached the
-        state ``x`` after level ``l`` with mass ``π`` is scored as if everything finer were
-        one Gaussian with the prior's spread about ``x``:
+        state ``x`` after level ``l`` with mass ``π`` is scored as if everything finer spread
+        the endpoint about ``x`` as the prior would, every coordinate with the variance
 
-            log π − |y − x|² / 2(t + ρ) − (d/2) log(t + ρ),      ρ = v(x) Σ_{m>l} s_m²,
+            ρ = v(x) Σ_{m>l} s_m²,
 
         ``v`` the variance the prior gives one coordinate of the next level's ``φ`` at ``x``
-        (``spread`` of its atoms); after the last level ``ρ = 0`` and the score is the path's
-        own ``log π k_t(y − e)``.  The guess is chosen, not derived."""
-        dimension, depth = coordinates.dimension, coordinates.depth
+        (``spread`` of its atoms): ``log π`` and the law of the datum about ``x``
+        (``Observation.around``), for a Gaussian ``−|y − x|² / 2(t + ρ) − (d/2) log(t + ρ)``.
+        After the last level ``ρ = 0`` and the score is the path's own, up to what is the same
+        for every path.  The guess is chosen, not derived."""
+        depth = coordinates.depth
         odds, finer = coordinates.log_weights(), model.finer()
 
         def one(point: Array) -> Array:
@@ -60,12 +62,10 @@ class Beam(Frozen):
                 room = its.atoms.count
                 placed = states[:, None, :] + model.scales[level] * its.atoms.fans(states)
                 mass = masses[:, None] + odds[level][None, :]  # (W, Q), as ``placed`` (W, Q, d)
-                around = model.variance + jx.zeros(mass.shape, model.dtype)
                 later = coordinates.levels.after(level)
-                if later is not None:
-                    around = around + finer[level] * later.atoms.spread(placed)
-                apart = jnp.sum((point - placed) ** 2, axis=-1)
-                mark = mass - 0.5 * apart / around - 0.5 * dimension * jnp.log(around)
+                nothing = jx.zeros(mass.shape, model.dtype)
+                spread = nothing if later is None else finer[level] * later.atoms.spread(placed)
+                mark = mass + model.seen.around(point, placed, spread)
                 kept = min(self.width, states.shape[0] * room)
                 best = jx.top_k(mark.reshape(-1), kept)[1]
                 before, taken = best // room, best % room

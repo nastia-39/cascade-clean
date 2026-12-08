@@ -1,9 +1,10 @@
 """The cascade as a density: what of it the walk does not move (``Model``: the scales and
-``t``), and with the ``Coordinates`` of a point (``langevin.euclidean``), where a path ends and
-what a path and a datum weigh together.
+how an endpoint is seen), and with the ``Coordinates`` of a point (``langevin.euclidean``),
+where a path ends and what a path and a datum weigh together.
 
 A path takes one atom of every level and moves a state from the origin, ``x_0 = 0``,
-``x_{l+1} = x_l + s_l φ(x_l; θ)`` (CLAUDE.md §1); a datum is the endpoint seen through ``k_t``.
+``x_{l+1} = x_l + s_l φ(x_l; θ)`` (CLAUDE.md §1); a datum is the endpoint seen through the law
+of ``langevin.observation`` at the temperature ``t``: ``k_t`` for the Gaussian of the page.
 """
 
 from __future__ import annotations
@@ -11,7 +12,6 @@ from __future__ import annotations
 from itertools import accumulate
 
 import equinox as eqx
-import jax.numpy as jnp
 from jax import Array
 
 from clear import jx
@@ -19,6 +19,7 @@ from clear.geometry import Frozen
 from clear.jx import Scalar
 from langevin.euclidean import Coordinates, Level
 from langevin.index import LevelIdx, Paths, PerLevel
+from langevin.observation import Observation
 
 __all__ = ["Model", "States"]
 
@@ -48,25 +49,25 @@ class Model(Frozen):
 
     scales: PerLevel[Array] = eqx.field(converter=_scales)
     """``s_l`` of every level; given as an array ``(L,)`` it is told apart by level."""
-    variance: float | Scalar
-    """``t``: the variance of the kernel ``k_t`` (CLAUDE.md §2.4)."""
+    seen: Observation
+    """How an endpoint is seen, at the temperature ``t`` (CLAUDE.md §2.4)."""
 
     @classmethod
     def geometric(
-        cls, depth: int, variance: float | Scalar, rho: float = 0.5, dtype: jx.DTypeLike = None
+        cls, depth: int, seen: Observation, rho: float = 0.5, dtype: jx.DTypeLike = None
     ) -> Model:
         """The scales of the page, ``s_l = ρ^l`` for ``l = 1, …, L`` with ``ρ = 1/2``
-        (CLAUDE.md §1), at ``variance``."""
-        return cls(jx.asarray([rho ** (index + 1) for index in range(depth)], dtype), variance)
+        (CLAUDE.md §1), seen through ``seen``."""
+        return cls(jx.asarray([rho ** (index + 1) for index in range(depth)], dtype), seen)
 
     @property
     def dtype(self) -> jx.DTypeLike:
         """The numbers the states are held in: those of the scales."""
         return self.scales.first.dtype
 
-    def at(self, variance: float | Scalar) -> Model:
+    def at(self, temperature: float | Scalar) -> Model:
         """The same model at another temperature."""
-        return Model(self.scales, variance)
+        return Model(self.scales, self.seen.at(temperature))
 
     def finer(self) -> PerLevel[Array]:
         """``Σ_{m > l} s_m²`` for every level ``l``: how far the finer levels move a state,
@@ -94,12 +95,11 @@ class Model(Frozen):
         return States(PerLevel(states[:-1]), states[-1])
 
     def log_joint(self, coordinates: Coordinates, paths: Paths, batch: Array) -> Array:
-        """``(B, S)``: ``log π_κ + log k_t(y_n − e_κ)`` for the ``S`` paths of each of the
+        """``(B, S)``: ``log π_κ + log p_t(y_n | e_κ)`` for the ``S`` paths of each of the
         ``B`` data ``batch`` ``(B, d)``."""
         masses = sum(
             (paths[level].take(logged) for level, logged in coordinates.log_weights().items()),
             jx.zeros(paths.shape, batch.dtype),
         )
-        gaps = batch[:, None, :] - self.reached(coordinates, paths).endpoint
-        constant = 0.5 * coordinates.dimension * jnp.log(2.0 * jnp.pi * self.variance)
-        return masses - jnp.sum(gaps * gaps, axis=-1) / (2.0 * self.variance) - constant
+        endpoints = self.reached(coordinates, paths).endpoint
+        return masses + self.seen.log_density(batch[:, None, :], endpoints)

@@ -10,14 +10,15 @@ A form is held with the partial of every ``G`` in its own coordinate, which ``di
 **The form of the data.**  Along a path the endpoint is affine in the atom of level ``l`` with
 the others held: ``∂e/∂b_i = s_l M[:, i]`` and ``∂e/∂A_{ij} = s_l M[:, i] x_j``, with ``x`` the
 input state of the level and ``M = Π_{m > l} (I + s_m A_m)`` what the later levels do to a move
-of the state.  So for a path ``κ`` through the atom, with ``φ_j`` one of ``1`` (for ``b``) and
-``x_j`` (for ``A``), ``g_κ = (s_l / t) (Mᵀ(y − e_κ))_i φ_j`` and
-``h_κ = −(s_l² / t) ‖M[:, i]‖² φ_j²`` are the first and second derivatives of
-``log k_t(y − e_κ)``, and
+of the state.  A datum is seen coordinate by coordinate (``langevin.observation``); with ``u``
+and ``v`` the first and second partials of ``log p_t(y | e_κ)`` in the coordinates of the
+endpoint, ``(y − e_κ) / t`` and ``−1 / t`` for a Gaussian, and ``φ_j`` one of ``1`` (for ``b``)
+and ``x_j`` (for ``A``), ``g_κ = s_l (Mᵀ u)_i φ_j`` and ``h_κ = s_l² Σ_m v_m M[m, i]² φ_j²``
+are the first and second derivatives of ``log p_t(y | e_κ)`` for a path ``κ`` through the atom, and
 
     a = Σ_{κ ∋ k} r_κ g_κ,        ∂a/∂θ = Σ_{κ ∋ k} r_κ (g_κ² + h_κ) − a².
 
-The levels are gone through from the finest to the coarsest, with ``Mᵀ(y − e)`` and ``M``
+The levels are gone through from the finest to the coarsest, with ``Mᵀ u`` and ``M``
 carried back (``Pulled``); at a level the paths and the shares of the E-step are those of
 ``Through``.  Which coordinates an atom has, and what its level does to ``M``,
 are asked of the atoms (``gathered``, ``backed`` of ``langevin.euclidean``).
@@ -51,7 +52,6 @@ from jaxtyping import PRNGKeyArray
 
 from clear import jx
 from clear.geometry import Cotangent, Frozen, Point, Tangent
-from clear.jx import Scalar
 from clear.metric import BlockMetric, Derivatives, DiagonalForm, DiagonalMetric
 from langevin.euclidean import Atoms, Coordinates, Level, Logits
 from langevin.expectation import Expected
@@ -74,29 +74,32 @@ __all__ = [
 
 
 class Pulled(Frozen):
-    """What the levels finer than one do to the residual of every path, ``(B, S)`` of them."""
+    """What the levels finer than one do to what every path's datum says of its endpoint,
+    ``(B, S)`` of them: ``u`` and ``v`` are the first and second partials of ``log p_t(y | e)``
+    in every coordinate of the endpoint (``Observation.derivatives``)."""
 
-    residual: Array
-    """``Mᵀ(y − e)`` ``(B, S, d)``."""
+    slope: Array
+    """``Mᵀ u`` ``(B, S, d)``."""
+    curve: Array
+    """``v`` ``(B, S, d)``, at the endpoint."""
     carried: Array | None
     """``M`` ``(B, S, d, d)``; none: the identity."""
 
-    def lengths(self) -> Array:
-        """``‖M[:, i]‖²`` ``(B, S, d)``."""
+    def bends(self) -> Array:
+        """``Σ_j v_j M[j, i]²`` ``(B, S, d)``."""
         if self.carried is None:
-            return jx.ones(self.residual.shape, self.residual.dtype)
-        return jnp.sum(self.carried**2, axis=-2)
+            return self.curve
+        return jnp.sum(self.curve[..., :, None] * self.carried**2, axis=-2)
 
-    def derivatives(self, scale: Array, variance: float | Scalar) -> Derivatives:
+    def derivatives(self, scale: Array) -> Derivatives:
         """``g`` and ``h`` of every path in the ``b`` of the atom it takes on a level of the
         scale ``scale`` (the top of this file)."""
-        return Derivatives(
-            (scale / variance) * self.residual, -(scale**2 / variance) * self.lengths()
-        )
+        return Derivatives(scale * self.slope, scale**2 * self.bends())
 
     def back(self, atoms: Atoms, slots: AtomIdx, scale: Array) -> Pulled:
         """The same one level back, through the atoms ``slots`` of that level."""
-        return Pulled(*atoms.backed(slots, scale, self.residual, self.carried))
+        slope, carried = atoms.backed(slots, scale, self.slope, self.carried)
+        return Pulled(slope, self.curve, carried)
 
 
 class Through(Frozen):
@@ -213,7 +216,7 @@ def seen_by_levels(
         pulled, finer = so_far
         level, its = numbered
         through = Through(found.shares, found.paths[level], its.atoms.count)
-        along = pulled.derivatives(model.scales[level], model.variance)
+        along = pulled.derivatives(model.scales[level])
         earlier = (
             pulled
             if levels.is_first(level)
@@ -221,7 +224,8 @@ def seen_by_levels(
         )
         return earlier, (Seen(through, along, states.into(level)), *finer)
 
-    last = Pulled(batch[:, None, :] - states.endpoint, None)
+    said = model.seen.derivatives(batch[:, None, :], states.endpoint)
+    last = Pulled(said.first, said.second, None)
     nothing: tuple[Seen, ...] = ()
     return PerLevel(reduce(one_back, levels.reversed_items(), (last, nothing))[1])
 

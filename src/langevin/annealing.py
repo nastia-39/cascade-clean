@@ -15,9 +15,9 @@ stop it (``Best``).
 ``Settle.fall`` and no coordinate was moved by the drift by more than ``Settle.rest`` standard
 deviations of its noise (``walk.unrest``).  Both are chosen, not derived.
 
-**The data at ``t``** (``Heated``).  The walk at ``t`` may see the data through the same heat
-flow as the kernel: with noise of the variance ``t − σ²`` added, one draw per datum kept for the
-whole fit and scaled with ``t``.
+**The data at ``t``** (``Heated``).  The walk at ``t`` may see the data as data of the law at
+``t`` (``Observation.noised``): for a Gaussian with noise of the variance ``t − σ²`` added, the
+same heat flow as the kernel.  One draw per datum is kept for the whole fit.
 
 **The pace of a temperature** (``Stride``).  ``c`` may be chosen at every temperature from how
 stiff the function is where the walk arrives (``langevin.stiffness``), ``c = κ · 2 / λ``, and
@@ -42,6 +42,7 @@ from langevin.expectation import expected
 from langevin.metric import Diagonal, Fisher
 from langevin.model import Model
 from langevin.objective import Objective
+from langevin.observation import Observation
 from langevin.search import PathSearch
 from langevin.stiffness import stiffest
 from langevin.walk import Pace, Walk, rested, traced, unrest
@@ -170,18 +171,21 @@ class Heated(Frozen):
 
     data: Array
     """``(N, d)``, as they are: seen so at ``cold``."""
-    blur: Array | None
-    """``(N, d)``, a standard normal draw per datum; ``None``: the data are seen as they are
-    at every temperature."""
+    draw: Array | None
+    """What the data of every temperature are made from (``Observation.drawn``), one draw
+    per datum; ``None``: the data are seen as they are at every temperature."""
     cold: float
-    """``σ²``: the variance of the noise the data already have.  0 where it is not known: the
-    noise added at ``t`` then has the variance ``t``."""
+    """The temperature of the law the data have: ``σ²`` for a Gaussian.  0 where that is not
+    known: the noise added at ``t`` then has the variance ``t``."""
+    seen: Observation
+    """The law the data are made data of; its own temperature is not read."""
 
     def at(self, temperature: float) -> Array:
-        """``data + √(t − σ²) · blur``."""
-        if self.blur is None:
+        """The data as data of the law at ``temperature``: as they are at ``cold`` and
+        below."""
+        if self.draw is None or temperature <= self.cold:
             return self.data
-        return self.data + math.sqrt(max(temperature - self.cold, 0.0)) * self.blur
+        return self.seen.at(temperature).noised(self.data, self.draw, self.cold)
 
 
 class Stride(Frozen):

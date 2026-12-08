@@ -12,6 +12,11 @@ potential is not lower than that of the block before by more than ``--settle`` n
 at that ``t`` (at most ``--most`` blocks).  With ``--settle`` negative every ``t`` gets one block.
 All of these are chosen, not derived.
 
+How an endpoint is seen (``--observation``, ``langevin.observation``): through the Gaussian of the
+page with ``--sigma``, or through a law of counts or a Gamma with the amount ``--amount`` of a
+datum; the temperature of the data is then ``1 / amount``, and with ``--noised`` the walk at ``t``
+sees the data as data of the law at ``t``.
+
 Scores: a law is scored on held-out data over the paths a beam finds for each datum (``--paths``
 of them, four times as many prefixes kept at every level): an upper bound of ``−log p``, for
 the fit and for the truth alike.
@@ -35,8 +40,11 @@ from clean.scene import draw_shift
 
 from clear.geometry import Point
 from langevin.annealing import Best, Cooling, Heated, Sampler, Settle, Stage, Stride, annealed
+from langevin.counts import Binomial, NegativeBinomial, Poisson
 from langevin.euclidean import AffineMaps, Coordinates, Level, Logits, Shifts
 from langevin.expectation import expected
+from langevin.gamma import Gamma
+from langevin.gaussian import Gaussian
 from langevin.metric import Blocks, Diagonal
 from langevin.model import Model
 from langevin.objective import Objective, PriorTerms
@@ -53,7 +61,18 @@ ap.add_argument(
 ap.add_argument("--atoms", type=int, default=8, help="Q: the atoms of every level of the fit")
 ap.add_argument("--d", type=int, default=50)
 ap.add_argument("--n", type=int, default=2000)
-ap.add_argument("--sigma", type=float, required=True)
+ap.add_argument("--sigma", type=float, help="with the Gaussian law: the noise of the data")
+ap.add_argument(
+    "--observation",
+    choices=["gaussian", "poisson", "negative-binomial", "binomial", "gamma"],
+    default="gaussian",
+    help="how an endpoint is seen (langevin.observation): y = x + σ ξ; Poisson(a e^x); negative binomial of the size a and the odds e^x; binomial of a trials and the chance σ(x); Gamma of the shape a and the scale e^x",
+)
+ap.add_argument(
+    "--amount",
+    type=float,
+    help="a, with a law that is no Gaussian: the exposure, the size, the trials or the shape of a datum; the temperature of the data is 1 / a",
+)
 ap.add_argument("--paths", type=int, default=16, help="S: paths listed per datum")
 ap.add_argument(
     "--width",
@@ -170,7 +189,11 @@ ap.add_argument("--label", default="", help="with --experiment: the run's label 
 args = ap.parse_args()
 
 real = np.float32
-depth, dimension, sigma2 = len(args.ks), args.d, args.sigma**2
+depth, dimension = len(args.ks), args.d
+gaussian = args.observation == "gaussian"
+if (args.sigma if gaussian else args.amount) is None:
+    raise SystemExit("the Gaussian law goes with --sigma, any other with --amount")
+cold = args.sigma**2 if gaussian else 1.0 / args.amount  # the temperature of the data
 scales = np.array([0.5 ** (level + 1) for level in range(depth)], real)  # CLAUDE.md §1
 fitted = args.levels or depth  # the levels of the fit
 if not 0 < fitted <= depth:
@@ -199,15 +222,39 @@ def equal_scene(count: int, held_count: int):
             if args.affine:
                 move = move + np.einsum("nij,nj->ni", taken[:, :, 1:], x)
             x = x + scales[level] * move
-        return (x + args.sigma * rng.normal(size=(m, dimension))).astype(real)
+        if gaussian:
+            return (x + args.sigma * rng.normal(size=(m, dimension))).astype(real)
+        return x.astype(real)
 
     return atoms, shares, sample(count), sample(held_count)
 
 
 if args.affine and not args.equal_weights:
     raise SystemExit("--affine goes with --equal-weights")
+
+
+def at(variance: float):
+    return jnp.asarray(variance, real)
+
+
+# how an endpoint is seen, at the temperature of the data
+law = {
+    "gaussian": Gaussian,
+    "poisson": Poisson,
+    "negative-binomial": NegativeBinomial,
+    "binomial": Binomial,
+    "gamma": Gamma,
+}[args.observation](at(cold))
 if args.equal_weights:
     thetas, weights, y, held = equal_scene(args.n, max(args.n // 4, 200))
+    if not gaussian:  # the endpoints were drawn: the data are seen through the law
+        seeing = jax.random.split(jax.random.key(args.seed + 11), 2)
+        y, held = (
+            np.asarray(law.sample(key, jnp.asarray(ends)))
+            for key, ends in zip(seeing, (y, held), strict=True)
+        )
+elif not gaussian:
+    raise SystemExit("a law that is no Gaussian goes with --equal-weights")
 else:
     thetas, weights, y, held = draw_shift(
         args.seed, tuple(args.ks), dimension, scales, args.sigma, args.n, max(args.n // 4, 200)
@@ -216,10 +263,6 @@ data, held_data = jnp.asarray(y), jnp.asarray(held)
 out = Path(args.out)
 out.mkdir(parents=True, exist_ok=True)
 (out / "log.jsonl").unlink(missing_ok=True)
-
-
-def at(variance: float):
-    return jnp.asarray(variance, real)
 
 
 def truth_level(index: int, theta: np.ndarray, weight: np.ndarray) -> Level:
@@ -242,7 +285,27 @@ truth = Point(
         )
     )
 )
-truth_model = Model(jnp.asarray(scales), at(sigma2))
+truth_model = Model(jnp.asarray(scales), law)
+
+
+def constant_at(t: float) -> float:
+    """What of ``log p_t`` involves neither a datum nor an endpoint: ``−(d/2) log 2πt`` for a
+    Gaussian."""
+    return law.at(t).constant(dimension)
+
+
+# The data at a temperature: with --noised the walk sees them as data of the law at t.
+blur = law.drawn(jax.random.key(args.seed + 7), data) if args.noised else None
+seen = Heated(data, blur, 0.0 if args.sigma_unknown else cold, law)
+
+
+def judged(t: float) -> float:
+    """The temperature a fit made at ``t`` is scored at, on the data as they are.  For the
+    Gaussian law it is ``t``.  For any other it is that of the data: the law at ``t`` is one
+    of data with less in them, which the data as they are do not have, and its ``−log p``
+    grows as ``t`` falls whatever the fit, so that scores at two ``t`` cannot be compared."""
+    return t if gaussian else cold
+
 
 _scoring = Beam(args.paths, 4 * args.paths)
 _log_p = jax.jit(lambda x, model, points: expected(x, model, points, _scoring).log_likelihood)
@@ -251,9 +314,10 @@ _log_p = jax.jit(lambda x, model, points: expected(x, model, points, _scoring).l
 def score(x, model, points, variance: float) -> np.ndarray:
     """``−log p_t`` per datum for the point ``x`` of ``model`` over the paths a beam finds for
     it (``--paths`` of them, four times as many prefixes kept at every level), without the
-    kernel's constant."""
-    constant = 0.5 * dimension * math.log(2.0 * math.pi * variance)
-    return -np.asarray(_log_p(x, model.at(at(variance)), points), np.float64) - constant
+    law's constant."""
+    return -np.asarray(_log_p(x, model.at(at(variance)), points), np.float64) + constant_at(
+        variance
+    )
 
 
 _held: dict[float, float] = {}
@@ -263,7 +327,7 @@ def held_at(model, x, t: float) -> float:
     """``−log p_t`` per held-out datum for the fit as it is at the temperature ``t`` (scored
     once a temperature: the recorder and ``--stop`` read the same number)."""
     if t not in _held:
-        _held[t] = float(score(x, model, held_data, t).mean())
+        _held[t] = float(score(x, model, held_data, judged(t)).mean())
     return _held[t]
 
 
@@ -298,13 +362,13 @@ if args.db:
     extra = {"seed": args.seed, "scales": [float(v) for v in scales], "eval_n": int(held.shape[0]),
              "metric": "langevin", "paths": args.paths, "slots": args.atoms, "langevin_dirichlet": args.dirichlet, "langevin_rest": args.rest, "langevin_all_paths": args.all_paths,
              "truth_weights": "equal" if args.equal_weights else "simplex", "langevin_caution": args.caution, "langevin_hot": args.hot, "langevin_noise": args.noise,
-             "langevin_prior": args.prior, "fit_levels": fitted, "walk_seed": args.seed if args.walk_seed is None else args.walk_seed, "fit_scales": "none" if args.no_scales else "2^-l", "langevin_affine": args.affine, "langevin_noised": args.noised, "langevin_blocks": args.blocks, "langevin_stiff": args.stiff, "langevin_time": args.time if args.stiff > 0 else None, "langevin_sigma_unknown": args.sigma_unknown, "langevin_paths": "all" if args.all_paths else "found anew", "langevin_settle": args.settle, "langevin_most": args.most, "langevin_steps": args.steps, "cooling_step": args.step,
+             "langevin_prior": args.prior, "fit_levels": fitted, "walk_seed": args.seed if args.walk_seed is None else args.walk_seed, "fit_scales": "none" if args.no_scales else "2^-l", "langevin_affine": args.affine, "langevin_noised": args.noised, "langevin_blocks": args.blocks, "langevin_stiff": args.stiff, "langevin_time": args.time if args.stiff > 0 else None, "langevin_sigma_unknown": args.sigma_unknown, "langevin_observation": args.observation, "langevin_amount": args.amount, "langevin_paths": "all" if args.all_paths else "found anew", "langevin_settle": args.settle, "langevin_most": args.most, "langevin_steps": args.steps, "cooling_step": args.step,
              "held_out_paths": args.paths, "langevin_width": args.width or 2 * args.paths}  # fmt: skip
     target: dict[float, float] = {}
 
     def held_score(state, t: float) -> tuple[float, float]:
         if t not in target:
-            target[t] = float(score(truth, truth_model, held_data, t).mean())
+            target[t] = float(score(truth, truth_model, held_data, judged(t)).mean())
         return held_at(state.model, state.point, t), target[t]
 
     def shown(state) -> dict[str, np.ndarray]:
@@ -328,7 +392,7 @@ if args.db:
                 "annealed objective, is the endpoint law recovered?",
             )  # fmt: skip
         book.close()
-    recorder = DbRecorder(args.db, None, args.n, dimension, scales, args.sigma, list(args.ks), extra, args.experiment,
+    recorder = DbRecorder(args.db, None, args.n, dimension, scales, args.sigma if gaussian else math.sqrt(cold), list(args.ks), extra, args.experiment,
                           args.label, drawn=drawn, group="affine" if args.affine else "translation", score=held_score, shown=shown)  # fmt: skip
     spec = {
         "priors": [
@@ -350,9 +414,8 @@ def as_state(model, x):
 
 
 # ------------------------------------------------------------------------------- the walk
-centred = y.astype(np.float64) - y.mean(axis=0)
-hot = args.hot * float(np.linalg.svd(centred, compute_uv=False)[0] ** 2 / args.n)
-cooling = Cooling(hot, sigma2, args.step)
+hot = args.hot * law.wide(y.astype(np.float64))
+cooling = Cooling(hot, cold, args.step)
 objective = Objective(PriorTerms(prior=at(args.prior), dirichlet=at(args.dirichlet)))
 width = args.width or 2 * args.paths
 search = Whole() if args.all_paths else Beam(args.paths, width)
@@ -365,20 +428,13 @@ sampler = Sampler(
 )
 rule = Settle(args.settle, args.rest, args.most)
 stride = Stride(args.stiff, args.caution, args.time) if args.stiff > 0 else None
-print(f"N {args.n} d {dimension} scales {scales.tolist()} sigma {args.sigma} truth K {args.ks}; "
+print(f"N {args.n} d {dimension} scales {scales.tolist()} {args.observation} at the temperature {cold:.3g} truth K {args.ks}; "
       f"fit {args.atoms} atoms a level, {args.paths} paths a datum; {len(cooling.temperatures())} temperatures "
       f"from {hot:.3g}, blocks of {args.steps} steps until the potential falls by <= {args.settle} (at most {args.most}), "
       f"c = {args.caution}, noise {args.noise}, prior weight {args.prior}, prior of the weights {args.dirichlet}, paths {'all' if args.all_paths else f'found anew each step, {width} prefixes kept'}", flush=True)  # fmt: skip
 
 _expected = jax.jit(lambda point, model, points: expected(point, model, points, search))
-# one standard normal draw per datum: at t the walk sees data + √(t − σ²) · draw
-blur = jax.random.normal(jax.random.key(args.seed + 7), data.shape, real) if args.noised else None
 began = time.time()
-
-
-def constant_at(t: float) -> float:
-    """``(d/2) log 2πt``: the constant of the kernel."""
-    return 0.5 * dimension * math.log(2.0 * math.pi * t)
 
 
 def report(stage: Stage) -> None:
@@ -389,7 +445,7 @@ def report(stage: Stage) -> None:
     found = _expected(walk.point, model, points)
     if not bool(jnp.all(jnp.isfinite(found.log_likelihood))):
         raise FloatingPointError(f"the listed likelihood is not finite at t = {t:.3g}")
-    nll = -float(jnp.sum(found.log_likelihood)) - args.n * constant  # without the constant
+    nll = -float(jnp.sum(found.log_likelihood)) + args.n * constant  # without the constant
     slots = np.asarray(found.paths.value).reshape(-1, fitted)
     shares = np.asarray(found.shares, np.float64).reshape(-1)
     holding = [
@@ -408,7 +464,7 @@ def report(stage: Stage) -> None:
            "tau": stage.taken * args.caution, "time": round(time.time() - began, 2)}  # fmt: skip
     with open(out / "log.jsonl", "a") as log:
         log.write(json.dumps(row) + "\n")
-    print(f"t {t:9.3g}  -ll/N {nll / args.n + constant:10.3f}  atoms holding data {holding}  spread {' '.join(f'{v:.2f}' for v in spread)}  heavy {' '.join(f'{v:.1f}' for v in heavy)}  "
+    print(f"t {t:9.3g}  -ll/N {nll / args.n - constant:10.3f}  atoms holding data {holding}  spread {' '.join(f'{v:.2f}' for v in spread)}  heavy {' '.join(f'{v:.1f}' for v in heavy)}  "
           f"c {row['caution']:.3f} steps {blocks * args.steps:6d}{' ' if settled else '!'} tau {row['tau']:8.3f}  {row['time']:7.1f} s", flush=True)  # fmt: skip
     if recorder:
         recorder.shown = None  # the support never changes: a snapshot at every temperature
@@ -420,8 +476,8 @@ try:
     for stage in annealed(
         sampler,
         begun(Point(Coordinates.centred(fitted, args.atoms, dimension, real, args.affine))),
-        Model.geometric(fitted, at(hot), 1.0 if args.no_scales else 0.5, real),
-        Heated(data, blur, 0.0 if args.sigma_unknown else sigma2),
+        Model.geometric(fitted, law.at(at(hot)), 1.0 if args.no_scales else 0.5, real),
+        seen,
         cooling,
         rule,
         jax.random.key(args.seed if args.walk_seed is None else args.walk_seed),
@@ -431,10 +487,10 @@ try:
         latest, t = stage, stage.temperature
         if args.stop > 0:
             held_now = held_at(stage.model, stage.settling.walk.point, t)
-            best = best.given(stage, held_now + constant_at(t))  # with the kernel's constant
+            best = best.given(stage, held_now - constant_at(judged(t)))  # with the law's constant
             if best.spent(args.stop):
                 assert best.stage is not None
-                print(f"stopped at t = {t:.3g}: the held-out -ll/N {held_now + constant_at(t):.3f} has been above its best "
+                print(f"stopped at t = {t:.3g}: the held-out -ll/N {held_now - constant_at(judged(t)):.3f} has been above its best "
                       f"{best.score:.3f} (at t = {best.stage.temperature:.3g}) for {best.worse} temperatures; the fit returned is that one", flush=True)  # fmt: skip
                 stopped = True
                 break
@@ -450,11 +506,13 @@ elapsed = time.time() - began
 
 # --------------------------------------------------------------------------- the divergence
 fit = walk.point
+ended = judged(ended)
 difference = score(fit, model, held_data, ended) - score(truth, truth_model, held_data, ended)
 kl, se = float(difference.mean()), float(difference.std(ddof=1) / math.sqrt(difference.shape[0]))
 summary = {
     "atoms": args.atoms, "truth_K": list(args.ks), "kl": kl, "kl_se": se, "kl_median": float(np.median(difference)),
     "scored_at": ended, "train_nll_fit": float(score(fit, model, data, ended).mean()), "train_nll_truth": float(score(truth, truth_model, data, ended).mean()),
+    "observation": args.observation, "amount": args.amount,
     "seconds": round(elapsed, 1), "tau": tau, "steps": taken, "temperatures": len(cooling.temperatures()), "precision": "float32",
     "constants": {"caution": args.caution, "noise": args.noise, "hot": args.hot, "prior": args.prior, "dirichlet": args.dirichlet, "rest": args.rest, "all_paths": args.all_paths, "affine": args.affine, "noised": args.noised, "blocks": args.blocks, "sigma_unknown": args.sigma_unknown, "no_scales": args.no_scales, "settle": args.settle, "most": args.most, "steps": args.steps, "step": args.step, "paths": args.paths},
 }  # fmt: skip

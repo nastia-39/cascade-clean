@@ -44,6 +44,7 @@ from langevin.euclidean import (  # noqa: E402
     Shifts,
 )
 from langevin.expectation import Expected, expected  # noqa: E402
+from langevin.gaussian import Gaussian  # noqa: E402
 from langevin.index import AtomIdx, LevelIdx, Paths, PerLevel  # noqa: E402
 from langevin.metric import (  # noqa: E402
     Blocks,
@@ -85,7 +86,7 @@ def scattered(key, depth, atoms, affine):
 
 def scene(depth, atoms, affine, seed=0):
     """A model, a point with scattered atoms and unequal weights, and data drawn from them."""
-    model = Model.geometric(depth, VARIANCE, dtype=jnp.float64)
+    model = Model.geometric(depth, Gaussian(VARIANCE), dtype=jnp.float64)
     drawn = scattered(jx.key(seed), depth, atoms, affine)
     uneven = jnp.log(jnp.linspace(1.0, 2.0, atoms) / jnp.sum(jnp.linspace(1.0, 2.0, atoms)))
     levels = drawn.value.levels.map(lambda level: Level(level.atoms, Logits(uneven)))
@@ -245,7 +246,7 @@ def test_nothing_can_be_changed_once_made():
     shifts = Shifts(given)
     given[0, 0] = 7.0
     assert float(shifts.value[0, 0]) == 1.0
-    model = Model.geometric(2, VARIANCE)
+    model = Model.geometric(2, Gaussian(VARIANCE))
     x = Point(Coordinates.centred(2, 3, DIMENSION, affine=True))
     start = begun(x)
     level = x.value.levels[LevelIdx(1)]
@@ -322,7 +323,7 @@ def test_paths_are_read_by_level_and_atoms_by_atom():
 def test_the_scales_of_a_model_are_told_apart_by_level():
     """Given as an array the scales are one for every level; ``finer`` is the sum of the
     squares of those of the finer levels, none after the last."""
-    model = Model(jnp.asarray([0.5, 0.25, 0.125]), VARIANCE)
+    model = Model(jnp.asarray([0.5, 0.25, 0.125]), Gaussian(VARIANCE))
     assert isinstance(model.scales, PerLevel) and len(model.scales) == 3
     np.testing.assert_allclose(jnp.stack(tuple(model.scales)), [0.5, 0.25, 0.125])
     np.testing.assert_allclose(
@@ -333,8 +334,8 @@ def test_the_scales_of_a_model_are_told_apart_by_level():
 
 # ------------------------------------------------------------------------------- the model
 def test_a_model_at_another_temperature_keeps_its_scales():
-    model = Model.geometric(3, VARIANCE, dtype=jnp.float64)
-    assert float(model.at(2.0).variance) == 2.0
+    model = Model.geometric(3, Gaussian(VARIANCE), dtype=jnp.float64)
+    assert float(model.at(2.0).seen.temperature) == 2.0
     np.testing.assert_allclose(jnp.stack(tuple(model.at(2.0).scales)), [0.5, 0.25, 0.125])
 
 
@@ -351,7 +352,7 @@ def test_a_walk_starts_with_every_atom_at_zero_and_equal_weights(affine):
 
 
 def test_the_scales_of_the_page():
-    model = Model.geometric(3, VARIANCE, dtype=jnp.float64)
+    model = Model.geometric(3, Gaussian(VARIANCE), dtype=jnp.float64)
     np.testing.assert_allclose(jnp.stack(tuple(model.scales)), [0.5, 0.25, 0.125])
 
 
@@ -677,11 +678,11 @@ def test_the_temperatures_of_a_cooling_fall_by_a_fixed_factor_and_end_at_the_col
 
 def test_heated_data_have_noise_of_the_variance_t_less_their_own():
     data, blur = jnp.ones((4, 2)), jnp.arange(8.0).reshape(4, 2)
-    heated = Heated(data, blur, cold=0.25)
+    heated = Heated(data, blur, 0.25, Gaussian(1.0))
     np.testing.assert_allclose(heated.at(1.25), data + blur)
     np.testing.assert_allclose(heated.at(0.25), data)
-    assert Heated(data, None, cold=0.25).at(1.25) is data
-    np.testing.assert_allclose(Heated(data, blur, cold=0.0).at(4.0), data + 2.0 * blur)
+    assert Heated(data, None, 0.25, Gaussian(1.0)).at(1.25) is data
+    np.testing.assert_allclose(Heated(data, blur, 0.0, Gaussian(1.0)).at(4.0), data + 2.0 * blur)
 
 
 def test_a_settling_goes_on_until_at_rest_or_out_of_blocks_or_not_a_number():
@@ -741,14 +742,14 @@ def test_a_cooling_settles_the_walk_at_every_temperature_in_turn():
             sampler_of(noise=1.0),
             begun(x),
             model,
-            Heated(data, blur, VARIANCE),
+            Heated(data, blur, VARIANCE, Gaussian(VARIANCE)),
             cooling,
             Settle(most=2),
             jx.key(1),
         )
     )
     assert [stage.temperature for stage in stages] == list(cooling.temperatures())
-    assert [float(stage.model.variance) for stage in stages] == list(cooling.temperatures())
+    assert [float(stage.model.seen.temperature) for stage in stages] == list(cooling.temperatures())
     assert [stage.taken for stage in stages] == list(
         np.cumsum([5 * int(stage.settling.blocks) for stage in stages])
     )
@@ -768,7 +769,7 @@ def test_a_cooling_stops_where_the_potential_is_no_number():
         sampler_of(noise=1.0),
         begun(x),
         model,
-        Heated(data.at[0, 0].set(jnp.nan), None, VARIANCE),
+        Heated(data.at[0, 0].set(jnp.nan), None, VARIANCE, Gaussian(VARIANCE)),
         Cooling(VARIANCE, VARIANCE),
         Settle(),
         jx.key(1),
@@ -943,7 +944,7 @@ def test_a_stride_gives_every_temperature_its_pace_and_its_time():
             sampler_of(1.0),
             begun(x),
             model,
-            Heated(data, None, 0.0),
+            Heated(data, None, 0.0, Gaussian(VARIANCE)),
             Cooling(VARIANCE, VARIANCE / 2.0, 0.25),
             Settle(),
             jx.key(2),

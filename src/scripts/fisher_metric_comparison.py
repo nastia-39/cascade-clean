@@ -65,6 +65,7 @@ from clear.geometry import Cotangent, Frozen, Point, Tangent  # noqa: E402
 from clear.metric import differential  # noqa: E402
 from langevin.euclidean import AffineMaps, Coordinates, Level, Logits, Shifts  # noqa: E402
 from langevin.expectation import expected  # noqa: E402
+from langevin.gaussian import Gaussian  # noqa: E402
 from langevin.index import Paths  # noqa: E402
 from langevin.metric import Blocks, Diagonal  # noqa: E402
 from langevin.model import Model  # noqa: E402
@@ -155,7 +156,7 @@ def recorded_scene():
         return Level(Shifts(b) if index == 0 else AffineMaps(b, turns), logits)
 
     levels = tuple(level(index) for index in range(len(scales)))
-    return Model(jnp.asarray(scales, real), jnp.asarray(args.t, real)), Point(Coordinates(levels)), data  # fmt: skip
+    return Model(jnp.asarray(scales, real), Gaussian(jnp.asarray(args.t, real))), Point(Coordinates(levels)), data  # fmt: skip
 
 
 model, start, data = recorded_scene() if args.snapshot else drawn_scene()

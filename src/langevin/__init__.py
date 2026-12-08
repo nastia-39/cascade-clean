@@ -4,7 +4,13 @@ variation of the clean room's algorithm, not part of its derivation (``CLAUDE.md
 
     index          what levels and atoms are numbered by, and the structures so numbered
     euclidean      the coordinates of a point, and the rule ``φ``
-    model          the cascade as a density: the scales, ``t``, the states along a path
+    observation    how an endpoint is seen: the law of a datum at a temperature, and the
+                   data of a colder law made data of it
+    gaussian       the Gaussian law, ``y = x + √t ξ``
+    counts         the laws of a count: Poisson, negative binomial, binomial
+    gamma          the Gamma law
+    model          the cascade as a density: the scales, how an endpoint is seen, the states
+                   along a path
     search         which paths a datum has
     expectation    the E-step: the paths of every datum and their shares
     objective      ``F``, with the weights of its priors
@@ -13,4 +19,4 @@ variation of the clean room's algorithm, not part of its derivation (``CLAUDE.md
     annealing      a fit: the walk settled at every ``t`` of a cooling
     run            a fit of a drawn scene, scored and recorded
 
-``test_langevin.py`` holds the checks."""
+``test_langevin.py`` and ``test_observation.py`` hold the checks."""

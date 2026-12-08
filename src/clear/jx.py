@@ -27,6 +27,8 @@ __all__ = [
     "DTypeLike",
     "Scalar",
     "arange",
+    "beta_below",
+    "binomial",
     "asarray",
     "categorical_logits",
     "cholesky",
@@ -38,6 +40,7 @@ __all__ = [
     "eye",
     "flatnonzero",
     "fold_key",
+    "gamma",
     "grid",
     "inverse",
     "jacobian",
@@ -45,6 +48,9 @@ __all__ = [
     "jvp",
     "key",
     "log_factorial",
+    "log_beta",
+    "log_gamma",
+    "log_sigmoid",
     "logsumexp",
     "logsumexp_last",
     "lower_triangle",
@@ -52,9 +58,11 @@ __all__ = [
     "normal",
     "ones",
     "pad_rows",
+    "poisson",
     "ravel",
     "scan",
     "segment_sum",
+    "sigmoid",
     "singular",
     "solve",
     "solve_triangular",
@@ -72,11 +80,14 @@ __all__ = [
     "tree_vdot",
     "tree_where",
     "tree_zeros_like",
+    "uniform",
     "unique_rows",
     "value_and_grad",
     "vjp",
     "vmap",
     "while_loop",
+    "xlog1py",
+    "xlogy",
     "zeros",
 ]
 
@@ -347,6 +358,42 @@ def log_factorial(n: Array) -> Array:
     return jax.scipy.special.gammaln(n + 1.0)
 
 
+def log_gamma(a: Array) -> Array:
+    """``log Γ(a)`` for ``a > 0``."""
+    return jax.scipy.special.gammaln(a)
+
+
+def log_beta(a: Array, b: Array) -> Array:
+    """``log B(a, b) = log Γ(a) + log Γ(b) − log Γ(a + b)`` for ``a, b > 0``."""
+    return jax.scipy.special.betaln(a, b)
+
+
+def beta_below(a: Array, b: Array, x: Array) -> Array:
+    """``jax.scipy.special.betainc``: the chance that a Beta of the shapes ``a``, ``b`` is
+    below ``x``."""
+    return jax.scipy.special.betainc(a, b, x)
+
+
+def xlogy(x: Array, y: Array | float) -> Array:
+    """``x log y``, 0 where ``x`` is 0."""
+    return jax.scipy.special.xlogy(x, y)
+
+
+def xlog1py(x: Array, y: Array | float) -> Array:
+    """``x log(1 + y)``, 0 where ``x`` is 0."""
+    return jax.scipy.special.xlog1py(x, y)
+
+
+def sigmoid(x: Array) -> Array:
+    """``1 / (1 + e^{−x})``."""
+    return jax.nn.sigmoid(x)
+
+
+def log_sigmoid(x: Array) -> Array:
+    """``−log(1 + e^{−x})``, computed stably."""
+    return jax.nn.log_sigmoid(x)
+
+
 def logsumexp(a: Array) -> Scalar:
     """``log Σ exp(a)`` over all entries, computed stably."""
     return jax.nn.logsumexp(a)
@@ -376,6 +423,28 @@ def fold_key(key: PRNGKeyArray, number: int | Array) -> PRNGKeyArray:
 def normal(key: PRNGKeyArray, shape: Sequence[int], dtype: DTypeLike = None) -> Array:
     """``jax.random.normal``: standard normal samples of the given shape."""
     return jax.random.normal(key, tuple(shape), dtype=dtype or float)
+
+
+def uniform(key: PRNGKeyArray, shape: Sequence[int], dtype: DTypeLike = None) -> Array:
+    """``jax.random.uniform``: samples uniform on ``[0, 1)`` of the given shape."""
+    return jax.random.uniform(key, tuple(shape), dtype=dtype or float)
+
+
+def poisson(key: PRNGKeyArray, rate: Array) -> Array:
+    """``jax.random.poisson``: a Poisson count for every rate of ``rate``, as numbers of its
+    type."""
+    return jax.random.poisson(key, rate).astype(rate.dtype)
+
+
+def gamma(key: PRNGKeyArray, shape: Array) -> Array:
+    """``jax.random.gamma``: a Gamma draw of the scale 1 for every shape of ``shape``."""
+    return jax.random.gamma(key, shape, dtype=shape.dtype)
+
+
+def binomial(key: PRNGKeyArray, trials: Array, chance: Array) -> Array:
+    """``jax.random.binomial``: the successes of ``trials`` trials of the chance ``chance``,
+    as numbers of the type of ``chance``."""
+    return jax.random.binomial(key, trials, chance).astype(chance.dtype)
 
 
 def categorical_logits(key: PRNGKeyArray, logits: Array) -> Array:
