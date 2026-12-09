@@ -1,4 +1,5 @@
-"""The metric of the walk at a point: diagonal (``DiagonalMetric`` of ``cascade.riemannian``), the
+"""The metric of the walk at a point: diagonal (``DiagonalMetric`` of
+``cascade.base.riemannian``), the
 sum of two forms, that of the priors (``PriorTerms.form``) and that of the data
 (``empirical_fisher``): for every coordinate the sum over the data of the squares of the
 partials of ``log p(y_n)`` in it,
@@ -10,7 +11,7 @@ A form is held with the partial of every ``G`` in its own coordinate, which ``di
 **The form of the data.**  Along a path the endpoint is affine in the atom of level ``l`` with
 the others held: ``∂e/∂b_i = s_l M[:, i]`` and ``∂e/∂A_{ij} = s_l M[:, i] x_j``, with ``x`` the
 input state of the level and ``M = Π_{m > l} (I + s_m A_m)`` what the later levels do to a move
-of the state.  A datum is seen coordinate by coordinate (``cascade.observation``); with ``u``
+of the state.  A datum is seen coordinate by coordinate (``cascade.laws.observation``); with ``u``
 and ``v`` the first and second partials of ``log p_t(y | e_κ)`` in the coordinates of the
 endpoint, ``(y − e_κ) / t`` and ``−1 / t`` for a Gaussian, and ``φ_j`` one of ``1`` (for ``b``)
 and ``x_j`` (for ``A``), ``g_κ = s_l (Mᵀ u)_i φ_j`` and ``h_κ = s_l² Σ_m v_m M[m, i]² φ_j²``
@@ -21,7 +22,7 @@ are the first and second derivatives of ``log p_t(y | e_κ)`` for a path ``κ`` 
 The levels are gone through from the finest to the coarsest, with ``Mᵀ u`` and ``M``
 carried back (``Pulled``); at a level the paths and the shares of the E-step are those of
 ``Through``.  Which coordinates an atom has, and what its level does to ``M``,
-are asked of the atoms (``gathered``, ``backed`` of ``cascade.euclidean``).
+are asked of the atoms (``gathered``, ``backed`` of ``cascade.density.euclidean``).
 
 **In blocks** (``Blocks``).  The coordinates of an atom come in rows: those that make the
 coordinate ``i`` of ``φ``, ``θ_i = b_i`` for a shift and ``(b_i, A_{i1}, …, A_{id})`` for an
@@ -51,14 +52,14 @@ import jax.numpy as jnp
 from jax import Array
 from jaxtyping import PRNGKeyArray
 
-from cascade import jx
-from cascade.euclidean import Atoms, Coordinates, Level, Logits
-from cascade.expectation import Expected
-from cascade.geometry import Cotangent, Frozen, Point, Tangent
-from cascade.index import AtomIdx, LevelIdx, PerLevel
-from cascade.model import Model
-from cascade.objective import PriorTerms
-from cascade.riemannian import BlockMetric, Derivatives, DiagonalForm, DiagonalMetric
+from cascade.base import jx
+from cascade.base.geometry import Cotangent, Frozen, Point, Tangent
+from cascade.base.index import AtomIdx, LevelIdx, PerLevel
+from cascade.base.riemannian import BlockMetric, Derivatives, DiagonalForm, DiagonalMetric
+from cascade.density.euclidean import Atoms, Coordinates, Level, Logits
+from cascade.density.expectation import Expected
+from cascade.density.model import Model
+from cascade.density.objective import PriorTerms
 
 __all__ = [
     "BlockedMetric",

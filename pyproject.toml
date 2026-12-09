@@ -1,18 +1,40 @@
 [project]
-name = "langevin"
+name = "cascade"
 version = "0.0.1"
-description = "Langevin dynamics of the atoms and the weights of a cascade (../LANGEVIN.md)."
-requires-python = ">=3.13"
-dependencies = ["jax", "equinox", "jaxtyping", "numpy", "scipy"]
+description = "Langevin dynamics of the atoms and the weights of a cascade (WALK.md)."
+requires-python = ">=3.15"
+# The versions the fits were made with.  jax comes with its CUDA 13 libraries: the
+# environment needs nothing of the machine but the driver of the GPU.
+dependencies = [
+    "jax[cuda13]==0.12.0.1",
+    "equinox==0.13.8",
+    "jaxtyping==0.3.11",
+    "numpy==2.5.4",
+    "scipy==1.18.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "ruff==0.17.3",
+    "pyright==1.1.414",
+    "scipy-stubs==1.18.1.1",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["cascade"]
 
 [tool.pytest.ini_options]
-testpaths = ["langevin"]
-pythonpath = ["."]
+testpaths = ["cascade"]
 addopts = "-q"
 
 [tool.ruff]
 line-length = 100
-target-version = "py313"
+target-version = "py315"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
@@ -21,25 +43,18 @@ extend-ignore = ["F722", "F821"]
 
 # Scripts print tables: their lines are as long as the rows.
 [tool.ruff.lint.per-file-ignores]
-"langevin/scripts/*" = ["E501", "E402"]
-"langevin/run.py" = ["E501", "E402"]
-"langevin/transport.py" = ["E501"]
+"cascade/studies/*" = ["E501"]
+"cascade/record/pages.py" = ["E501"]
+"cascade/transport.py" = ["E501"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["langevin"]
+known-first-party = ["cascade"]
 
-# The package is held to strict.  The script of a fit, the recorder and the transport distance
-# (which talk to the earlier project's untyped database), the studies and the tests are not.
+# Every file of the package is held to strict.
 [tool.pyright]
-include = ["langevin"]
-exclude = [
-    "langevin/run.py",
-    "langevin/recorder.py",
-    "langevin/transport.py",
-    "langevin/scripts",
-    "langevin/test_langevin.py",
-    "langevin/test_observation.py",
-]
-extraPaths = ["."]
+include = ["cascade"]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.15"
 typeCheckingMode = "strict"
 reportUnnecessaryTypeIgnoreComment = true

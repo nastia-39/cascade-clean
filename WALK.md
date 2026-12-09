@@ -1,6 +1,6 @@
 # The Langevin cascade, as it runs now
 
-What `src/langevin/run.py` does with the flags of runs `4aafca10` (2 levels) and `0f655127`
+What `cascade/run.py` does with the flags of runs `4aafca10` (2 levels) and `0f655127`
 (5 levels): `--each --seen --noised --noise 1 --prior 1 --mass 1 --dirichlet 1`.
 
 ## Model and state

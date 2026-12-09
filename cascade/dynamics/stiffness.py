@@ -22,14 +22,14 @@ import jax.numpy as jnp
 from jax import Array
 from jaxtyping import PRNGKeyArray
 
-from cascade import jx
-from cascade.euclidean import Coordinates
-from cascade.expectation import Expected
-from cascade.geometry import Cotangent, Point
-from cascade.jx import Scalar
-from cascade.metric import Fisher
-from cascade.model import Model
-from cascade.objective import Objective
+from cascade.base import jx
+from cascade.base.geometry import Cotangent, Point
+from cascade.base.jx import Scalar
+from cascade.density.euclidean import Coordinates
+from cascade.density.expectation import Expected
+from cascade.density.model import Model
+from cascade.density.objective import Objective
+from cascade.dynamics.metric import Fisher
 
 __all__ = ["stiffest"]
 

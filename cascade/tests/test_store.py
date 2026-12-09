@@ -12,10 +12,10 @@ from typing import Any
 import numpy as np
 import pytest
 
-from cascade.dashboard import Dashboard, Serving
-from cascade.frames import Frames, Law, Level, Plane, Tree
-from cascade.labels import method_label, scene_label, varying
-from cascade.store import Store
+from cascade.record.dashboard import Dashboard, Serving
+from cascade.record.frames import Frames, Law, Level, Plane, Tree
+from cascade.record.labels import method_label, scene_label, varying
+from cascade.record.store import Store
 
 SCALES = [0.5, 0.25]
 D = 3
@@ -305,10 +305,22 @@ def test_nothing_reaches_outside_this_package() -> None:
         r"|cascade/cascade\b|cascade-clean/src|cascade-runs",
         re.MULTILINE,
     )
-    here = Path(__file__).resolve().parent
+    here = Path(__file__).resolve().parents[1]
     found = [
         str(path.relative_to(here))
         for path in here.rglob("*.py")
         if path.name != "test_store.py" and outside.search(path.read_text())
     ]
+    assert found == []
+
+
+def test_the_record_imports_nothing_of_the_numerical_code() -> None:
+    """The store and the dashboard start without JAX: no file of ``cascade.record`` imports
+    another folder of the package, JAX or NumPy's users of it."""
+    outside = re.compile(
+        r"^\s*(from|import)\s+(cascade\.(base|laws|density|dynamics|studies|run|transport)|jax|equinox)\b",
+        re.MULTILINE,
+    )
+    here = Path(__file__).resolve().parents[1] / "record"
+    found = [path.name for path in here.glob("*.py") if outside.search(path.read_text())]
     assert found == []

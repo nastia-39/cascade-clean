@@ -23,36 +23,37 @@ jump.
 
 **What a law gives.**  Its log-density, summed over the coordinates; the first and second
 partials of that in every coordinate of the endpoint (``derivatives``), which the metric is
-made of (``cascade.metric``); the log-density with the endpoint spread about a state
-(``around``), which the search of paths weighs a prefix by (``cascade.search``); a datum drawn
+made of (``cascade.dynamics.metric``); the log-density with the endpoint spread about a state
+(``around``), which the search of paths weighs a prefix by (``cascade.density.search``); a
+datum drawn
 (``sample``); and the temperature at which the data say little (``wide``), where a cooling
 starts.
 
-``Observation`` is the base; a law is one class: ``Gaussian`` (``cascade.gaussian``),
-``Poisson``, ``NegativeBinomial``, ``Binomial`` (``cascade.counts``), ``Gamma``
-(``cascade.gamma``).
+``Observation`` is the base; a law is one class: ``Gaussian`` (``cascade.laws.gaussian``),
+``Poisson``, ``NegativeBinomial``, ``Binomial`` (``cascade.laws.counts``), ``Gamma``
+(``cascade.laws.gamma``).
 """
 
 from __future__ import annotations
 
 from abc import abstractmethod
 from dataclasses import replace
-from typing import Self
+from typing import Any, Self
 
 import jax.numpy as jnp
-import numpy as np
-import numpy.typing as npt
 from jax import Array
 from jaxtyping import PRNGKeyArray
 
-from cascade.geometry import Frozen
-from cascade.jx import Scalar
-from cascade.riemannian import Derivatives
+from cascade.base import jx
+from cascade.base.geometry import Frozen
+from cascade.base.jx import Scalar
+from cascade.base.riemannian import Derivatives
+from cascade.laws.data import ObservedData
 
 __all__ = ["Observation"]
 
 
-class Observation(Frozen):
+class Observation[D: ObservedData = Any](Frozen):
     """The law of a datum ``(…, d)`` given the endpoint, coordinate by coordinate, at a
     temperature (the top of this file)."""
 
@@ -67,6 +68,24 @@ class Observation(Frozen):
     def at(self, temperature: float | Scalar) -> Self:
         """The same law at another temperature."""
         return replace(self, temperature=temperature)
+
+    def judged(self, temperature: float | Scalar) -> float | Scalar:
+        """The temperature at which a fit made at ``temperature`` is scored on data as they
+        are.  That of this law, the law of the data: the law at a hotter ``t`` is one of data
+        with less in them, which the data as they are do not have, and its ``−log p`` grows
+        as ``t`` falls whatever the fit, so that scores at two ``t`` cannot be compared."""
+        return self.temperature
+
+    def holding(self, values: Array) -> Self:
+        """This law with room for ``values`` ``(N, d)`` as its data, where a law must know
+        of its data what cannot be read off them in compiled code (``Counts.max_count``).
+        Itself, for a law that need know nothing."""
+        return self
+
+    @abstractmethod
+    def observed(self, values: Array) -> D:
+        """``values`` ``(N, d)`` as data of the kind this law is a law of."""
+        ...
 
     @abstractmethod
     def log_density(self, datum: Array, endpoint: Array) -> Array:
@@ -105,7 +124,7 @@ class Observation(Frozen):
         ...
 
     @abstractmethod
-    def noised(self, data: Array, draw: Array, cold: float) -> Array:
+    def noised(self, data: Array, draw: Array, cold: float | Scalar) -> Array:
         """``data``, which have the law at the temperature ``cold``, as data of this law, at
         a temperature above it; a function of ``draw`` (``drawn``)."""
         ...
@@ -116,13 +135,13 @@ class Observation(Frozen):
         ...
 
     @abstractmethod
-    def wide(self, data: npt.NDArray[np.float64]) -> float:
+    def wide(self, data: Array) -> Scalar:
         """The temperature at which the law is as wide as ``data`` ``(N, d)``, which have
         this law, are spread: well above it they say little of where the endpoints are.  A
         guess: it is where a cooling is started from, and nothing else."""
         ...
 
-    def spread(self, points: npt.NDArray[np.float64]) -> float:
+    def spread(self, points: Array) -> Scalar:
         """The largest eigenvalue of the covariance of ``points`` ``(N, d)``."""
-        centred = points - points.mean(axis=0)
-        return float(np.linalg.svd(centred, compute_uv=False)[0] ** 2 / points.shape[0])
+        centred = points - jnp.mean(points, axis=0)
+        return jx.eigh(centred.T @ centred / points.shape[0])[0][-1]

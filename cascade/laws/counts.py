@@ -1,4 +1,4 @@
-"""The laws of a count (``cascade.observation``): ``Poisson``, ``NegativeBinomial`` and
+"""The laws of a count (``cascade.laws.observation``): ``Poisson``, ``NegativeBinomial`` and
 ``Binomial``, each at the amount ``a = 1 / t``.
 
     Poisson             y ~ Poisson(a e^x)                      a: the exposure
@@ -23,26 +23,45 @@ numbers: the counts are to be small enough for it.
 from __future__ import annotations
 
 from abc import abstractmethod
+from dataclasses import replace
+from typing import Self
 
+import equinox as eqx
 import jax.numpy as jnp
-import numpy as np
-import numpy.typing as npt
 from jax import Array
 from jaxtyping import PRNGKeyArray
 
-from cascade import jx
-from cascade.jx import Scalar
-from cascade.observation import Observation
-from cascade.riemannian import Derivatives
+from cascade.base import jx
+from cascade.base.jx import Scalar
+from cascade.base.riemannian import Derivatives
+from cascade.laws.data import CountData
+from cascade.laws.observation import Observation
 
 __all__ = ["Binomial", "Counts", "NegativeBinomial", "Poisson"]
 
 
-class Counts(Observation):
+class Counts(Observation[CountData]):
     """The law of a count, held as a floating-point number, in every coordinate."""
 
+    max_count: int = eqx.field(static=True)
+    """The largest count among the data.  ``noised`` lists the counts that may be kept of a
+    datum, ``0, …, max_count``, and in compiled code how many there are must be known before
+    the data are: it is given here, once, and is no number of the arithmetic."""
+
+    def holding(self, values: Array) -> Self:
+        """This law with ``max_count`` the largest of ``values``."""
+        return replace(self, max_count=int(jnp.max(values)))
+
+    def observed(self, values: Array) -> CountData:
+        """``values`` as counts.  Raises ``ValueError`` where one is above ``max_count``:
+        ``noised`` would then keep too few of it, and say nothing."""
+        largest = int(jnp.max(values))
+        if largest > self.max_count:
+            raise ValueError(f"a count of {largest} is above max_count = {self.max_count}")
+        return CountData(values)
+
     @abstractmethod
-    def log_kept(self, kept: Array, counts: Array, cold: float) -> Array:
+    def log_kept(self, kept: Array, counts: Array, cold: float | Scalar) -> Array:
         """``log P(Y_a = kept | Y_A = counts)``, ``A = 1 / cold`` the amount of the data and
         ``a`` that of this law; ``−inf`` where no such count can be kept."""
         ...
@@ -58,10 +77,10 @@ class Counts(Observation):
         """A uniform draw for every count."""
         return jx.uniform(key, data.shape, data.dtype)
 
-    def noised(self, data: Array, draw: Array, cold: float) -> Array:
+    def noised(self, data: Array, draw: Array, cold: float | Scalar) -> Array:
         """The quantile at ``draw`` of the count kept of every count of ``data`` (the top of
         this file)."""
-        kept = jx.arange(int(jnp.max(data)) + 1).astype(data.dtype)
+        kept = jx.arange(self.max_count + 1).astype(data.dtype)
         below = jnp.cumsum(jnp.exp(self.log_kept(kept, data[..., None], cold)), axis=-1)
         held = jnp.sum(below < draw[..., None], axis=-1).astype(data.dtype)
         return jnp.minimum(held, data)
@@ -81,7 +100,7 @@ class Poisson(Counts):
         rate = self.amount * jnp.exp(endpoint)
         return Derivatives(datum - rate, -rate + jx.zeros(datum.shape, datum.dtype))
 
-    def log_kept(self, kept: Array, counts: Array, cold: float) -> Array:
+    def log_kept(self, kept: Array, counts: Array, cold: float | Scalar) -> Array:
         """Each event kept with the chance ``1/τ``: a binomial."""
         share = cold / self.temperature
         logged = (
@@ -94,10 +113,10 @@ class Poisson(Counts):
     def sample(self, key: PRNGKeyArray, endpoint: Array) -> Array:
         return jx.poisson(key, self.amount * jnp.exp(endpoint))
 
-    def wide(self, data: npt.NDArray[np.float64]) -> float:
+    def wide(self, data: Array) -> Scalar:
         """``t`` times what a count says of ``x``, ``a e^x``, about the mean count, times
         how ``log((y + ½) / a)`` is spread."""
-        return float(self.temperature) * float(data.mean()) * self.spread(np.log(data + 0.5))
+        return self.temperature * jnp.mean(data) * self.spread(jnp.log(data + 0.5))
 
 
 class NegativeBinomial(Counts):
@@ -122,7 +141,7 @@ class NegativeBinomial(Counts):
         chance, both = jx.sigmoid(endpoint), datum + self.amount
         return Derivatives(datum - both * chance, -both * chance * (1.0 - chance))
 
-    def log_kept(self, kept: Array, counts: Array, cold: float) -> Array:
+    def log_kept(self, kept: Array, counts: Array, cold: float | Scalar) -> Array:
         """A beta-binomial of the shapes ``a`` and ``A − a``."""
         whole = 1.0 / cold
         own = jnp.minimum(self.amount, whole) + jx.zeros(kept.shape, kept.dtype)
@@ -140,12 +159,11 @@ class NegativeBinomial(Counts):
         size = self.amount + jx.zeros(endpoint.shape, endpoint.dtype)
         return jx.poisson(of_count, jx.gamma(of_rate, size) * jnp.exp(endpoint))
 
-    def wide(self, data: npt.NDArray[np.float64]) -> float:
+    def wide(self, data: Array) -> Scalar:
         """``t`` times what a count says of ``x``, ``a σ(x)``, about ``a ȳ / (ȳ + a)``, times
         how ``log((y + ½) / a)`` is spread."""
-        mean = float(data.mean())
-        said = mean / (mean + float(self.amount))
-        return said * self.spread(np.log(data + 0.5))
+        mean = jnp.mean(data)
+        return mean / (mean + self.amount) * self.spread(jnp.log(data + 0.5))
 
 
 class Binomial(Counts):
@@ -175,7 +193,7 @@ class Binomial(Counts):
             first, -self.trials * chance * (1.0 - chance) + jx.zeros(first.shape, first.dtype)
         )
 
-    def log_kept(self, kept: Array, counts: Array, cold: float) -> Array:
+    def log_kept(self, kept: Array, counts: Array, cold: float | Scalar) -> Array:
         """The successes among ``m`` of the ``A`` trials: a hypergeometric."""
         whole = jnp.round(1.0 / cold) + jx.zeros(kept.shape, kept.dtype)
         trials = jnp.minimum(self.trials, whole)
@@ -189,10 +207,10 @@ class Binomial(Counts):
         trials = self.trials + jx.zeros(endpoint.shape, endpoint.dtype)
         return jx.binomial(key, trials, jx.sigmoid(endpoint))
 
-    def wide(self, data: npt.NDArray[np.float64]) -> float:
+    def wide(self, data: Array) -> Scalar:
         """``t`` times what a count says of ``x``, ``m σ(x) σ(−x)``, about ``p̄ (1 − p̄)`` a
         trial, times how the logit of ``(y + ½) / (m + 1)`` is spread."""
-        trials = float(self.trials)
-        chance = float(data.mean()) / trials
+        trials = self.trials
+        chance = jnp.mean(data) / trials
         guess = (data + 0.5) / (trials + 1.0)
-        return chance * (1.0 - chance) * self.spread(np.log(guess) - np.log1p(-guess))
+        return chance * (1.0 - chance) * self.spread(jnp.log(guess) - jnp.log1p(-guess))

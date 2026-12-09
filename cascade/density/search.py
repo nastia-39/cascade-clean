@@ -2,7 +2,7 @@
 
 A path takes one atom of every level (CLAUDE.md §1).  A datum has ``Π_l Q_l`` of them; the
 E-step weighs ``Whole``, every one, or ``Beam``, the heaviest few.  Either gives paths only:
-``found`` is the ``Paths`` (``cascade.index``) of the data, ``(B, S, L)`` integers: the atom
+``found`` is the ``Paths`` (``cascade.base.index``) of the data, ``(B, S, L)`` integers: the atom
 each of the ``S`` paths of each of the ``B`` data takes on every level; ``S`` is known from the
 sizes of the levels alone.
 """
@@ -15,11 +15,11 @@ import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
 
-from cascade import jx
-from cascade.euclidean import Coordinates
-from cascade.geometry import Frozen
-from cascade.index import Paths
-from cascade.model import Model
+from cascade.base import jx
+from cascade.base.geometry import Frozen
+from cascade.base.index import Paths
+from cascade.density.euclidean import Coordinates
+from cascade.density.model import Model
 
 __all__ = ["Beam", "PathSearch", "Whole"]
 

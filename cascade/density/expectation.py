@@ -1,7 +1,8 @@
 """The E-step: which paths a datum has at a point, and their shares.
 
 It is a function of the point and the data alone: for every datum it finds its paths
-(``PathSearch`` of ``cascade.search``: a beam from the coarsest level down, or every path) and
+(``PathSearch`` of ``cascade.density.search``: a beam from the coarsest level down, or every
+path) and
 their shares.  Nothing is carried from one step to the next but the point, so a step can be
 taken on any batch of the data.
 """
@@ -11,12 +12,12 @@ from __future__ import annotations
 import jax.numpy as jnp
 from jax import Array
 
-from cascade import jx
-from cascade.euclidean import Coordinates
-from cascade.geometry import Frozen, Point
-from cascade.index import Paths
-from cascade.model import Model
-from cascade.search import PathSearch
+from cascade.base import jx
+from cascade.base.geometry import Frozen, Point
+from cascade.base.index import Paths
+from cascade.density.euclidean import Coordinates
+from cascade.density.model import Model
+from cascade.density.search import PathSearch
 
 __all__ = ["Expected", "expected"]
 

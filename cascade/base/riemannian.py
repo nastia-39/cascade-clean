@@ -12,7 +12,7 @@ and the types say so: ``differential`` returns a ``Cotangent``.
 
 The parameters of this package are translated in their coordinates (CLAUDE.md §5), so a tangent
 has the pytree shape ``P`` of its point.  The metrics that come from the model are in
-``cascade.metric``.
+``cascade.dynamics.metric``.
 
 **At one point, diagonal.**  A ``DiagonalForm`` is a symmetric bilinear form on the tangents
 at one point that is diagonal in the coordinates, ``g(u, v) = Σ_i G_i u_i v_i``, held with the

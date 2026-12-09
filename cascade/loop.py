@@ -1,0 +1,76 @@
+"""The loop of a fit: one pass of it, and passes taken on the device until one is to be kept.
+
+One pass, at the temperature ``t`` of the annealing (``Loop.passed``):
+
+    the model and the data at ``t``            ``cascade.at(t)``, ``Model.noised``
+    one step on them                           ``EMStep``
+    the score of the point, where it is asked  ``Evaluation``, where ``Annealing.evaluates``
+    the annealing moved on                     ``Annealing.next``
+
+``Loop.until_due`` takes passes until one is due to be kept (``StepInfo.due``) or the fit is
+over, in one compiled loop: the script is entered once a row, not once a step.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from jaxtyping import PRNGKeyArray
+
+from cascade.base import jx
+from cascade.base.geometry import Frozen, Point
+from cascade.density.euclidean import Coordinates
+from cascade.density.evaluation import EvalInfo, Evaluation
+from cascade.density.model import Model
+from cascade.dynamics.annealing import Annealing
+from cascade.dynamics.em_step import EMStep
+from cascade.laws.data import ObservedData
+from cascade.log import StepInfo
+
+__all__ = ["Loop"]
+
+type Passed = tuple[Annealing, Point[Coordinates], StepInfo]
+"""The annealing and the point after a pass, and what the pass was."""
+
+
+class Loop[D: ObservedData = Any](Frozen):
+    """What every pass of a fit is taken with."""
+
+    cascade: Model[D]
+    """The scales and the law of the data, at the temperature of the data."""
+    data: D
+    eval_data: D
+    """Held out: the point is scored on them, as they are."""
+    em_step: EMStep
+    evaluate: Evaluation[D]
+    noise: PRNGKeyArray
+    """Of the draw the data of every temperature are made from."""
+    every: int
+    """A pass in this many is due to be kept; and every pass that was scored."""
+
+    def passed(self, annealing: Annealing, theta: Point[Coordinates]) -> Passed:
+        """One pass from ``theta`` (the top of this file)."""
+        model = self.cascade.at(annealing.t)
+        data_noised = model.noised(self.data, self.noise)
+        after, em_info = self.em_step(theta, model, data_noised, annealing.key)
+        eval_info = jx.cond(
+            annealing.evaluates(em_info),
+            lambda: self.evaluate(after, model, self.eval_data),
+            lambda: EvalInfo.none(annealing.scored.best.dtype),
+        )
+        info = StepInfo(annealing, after, em_info, eval_info)
+        return annealing.next(em_info, eval_info), after, info
+
+    @jx.compiled
+    def until_due(self, annealing: Annealing, theta: Point[Coordinates]) -> Passed:
+        """Passes from ``theta``, one at least, until one is due to be kept or the fit is
+        over: the annealing and the point after the last, and that pass."""
+
+        def unkept(carried: Passed) -> jx.Flag:
+            after, _, info = carried
+            return after.unfinished & ~info.due(self.every)
+
+        def again(carried: Passed) -> Passed:
+            return self.passed(carried[0], carried[1])
+
+        return jx.while_loop(unkept, again, self.passed(annealing, theta))

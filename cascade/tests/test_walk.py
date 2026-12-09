@@ -1,13 +1,13 @@
 """The Langevin walk (``cascade``): the types, and the closed forms against automatic
 differentiation of the whole sum over paths and the recursion of the model written out.
-Run: python -m pytest cascade/test_walk.py -q"""
+Run: python -m pytest cascade/tests/test_walk.py -q"""
 
 import dataclasses
 import importlib
 from collections.abc import Callable
 from typing import NamedTuple, is_protocol
 
-from cascade import jx
+from cascade.base import jx
 
 jx.double_precision()
 
@@ -20,18 +20,16 @@ from jax import Array  # noqa: E402
 from jaxtyping import PRNGKeyArray  # noqa: E402
 from numpy.typing import NDArray  # noqa: E402
 
-from cascade.annealing import (  # noqa: E402
-    Best,
-    Cooling,
-    Heated,
-    Sampler,
-    Settle,
-    Settling,
-    Stage,
-    Stride,
-    annealed,
+from cascade.base.geometry import Cotangent, Frozen, Point, Tangent  # noqa: E402
+from cascade.base.index import AtomIdx, LevelIdx, Paths, PerLevel  # noqa: E402
+from cascade.base.riemannian import (  # noqa: E402
+    BlockMetric,
+    DiagonalForm,
+    DiagonalMetric,
+    differential,
+    pair,
 )
-from cascade.euclidean import (  # noqa: E402
+from cascade.density.euclidean import (  # noqa: E402
     LEAST_LOGIT,
     AffineMaps,
     Coordinates,
@@ -39,38 +37,23 @@ from cascade.euclidean import (  # noqa: E402
     Logits,
     Shifts,
 )
-from cascade.expectation import Expected, expected  # noqa: E402
-from cascade.gaussian import Gaussian  # noqa: E402
-from cascade.geometry import Cotangent, Frozen, Point, Tangent  # noqa: E402
-from cascade.index import AtomIdx, LevelIdx, Paths, PerLevel  # noqa: E402
-from cascade.metric import (  # noqa: E402
+from cascade.density.evaluation import EvalInfo, Evaluation  # noqa: E402
+from cascade.density.expectation import Expected, expected  # noqa: E402
+from cascade.density.model import Model  # noqa: E402
+from cascade.density.objective import Objective, PriorTerms  # noqa: E402
+from cascade.density.search import Beam, Whole  # noqa: E402
+from cascade.dynamics.annealing import Annealing, Cooling, Rest, Sway  # noqa: E402
+from cascade.dynamics.em_step import EMStep, EMStepInfo, Pace, retracted  # noqa: E402
+from cascade.dynamics.metric import (  # noqa: E402
     Blocks,
     Diagonal,
     Fisher,
     empirical_fisher,
     seen_by_levels,
 )
-from cascade.model import Model  # noqa: E402
-from cascade.objective import Objective, PriorTerms  # noqa: E402
-from cascade.riemannian import (  # noqa: E402
-    BlockMetric,
-    DiagonalForm,
-    DiagonalMetric,
-    differential,
-    pair,
-)
-from cascade.search import Beam, Whole  # noqa: E402
-from cascade.stiffness import stiffest  # noqa: E402
-from cascade.walk import (  # noqa: E402
-    Pace,
-    Walk,
-    begun,
-    rested,
-    retracted,
-    stepped,
-    traced,
-    unrest,
-)
+from cascade.dynamics.stiffness import stiffest  # noqa: E402
+from cascade.laws.data import RealData  # noqa: E402
+from cascade.laws.gaussian import Gaussian  # noqa: E402
 
 DIMENSION, VARIANCE, COUNT = 3, 0.05, 40
 RULES = pytest.mark.parametrize("affine", [False, True])
@@ -155,7 +138,7 @@ def exactly(x: Point[Coordinates], model: Model, data: Array, terms: PriorTerms)
     """By automatic differentiation of the whole sum over paths, for every coordinate in the
     order of ``leaves``: ``F`` and ``dF``; ``Σ_n (∂ log p_n)²`` and its partial in the
     coordinate, ``Σ_n 2 ∂ log p_n ∂² log p_n``; and with the prior's part written out,
-    ``G`` and its partial (the top of ``cascade.metric``)."""
+    ``G`` and its partial (the top of ``cascade.dynamics.metric``)."""
     flat, shaped = jx.ravel(x.value)
     paths = Whole().found(x.value, model, data[:1])
 
@@ -286,7 +269,10 @@ def test_nothing_can_be_changed_once_made():
     """No field is set, added or deleted, on the coordinates, the three types, the model or
     the walk; and an array of NumPy given to an element is copied, so that changing it later
     changes nothing."""
-    names = "annealing euclidean expectation index metric model objective search walk"
+    names = (
+        "dynamics.annealing density.euclidean density.expectation base.index dynamics.metric "
+        "density.model density.objective density.search dynamics.em_step density.evaluation loop"
+    )
     for part in (importlib.import_module(f"cascade.{name}") for name in names.split()):
         for name in part.__all__:
             held = getattr(part, name)
@@ -298,7 +284,7 @@ def test_nothing_can_be_changed_once_made():
     assert float(shifts.value[0, 0]) == 1.0
     model = Model.geometric(2, Gaussian(VARIANCE))
     x = Point(Coordinates.centred(2, 3, DIMENSION, affine=True))
-    start = begun(x)
+    start = Sway.none(x)
     level = x.value.levels[LevelIdx(1)]
     for held, field in (
         (shifts, "value"),
@@ -311,8 +297,7 @@ def test_nothing_can_be_changed_once_made():
         (Tangent(x.value), "value"),
         (Cotangent(x.value), "value"),
         (model, "scales"),
-        (start, "point"),
-        (start.sway, "drift"),
+        (start, "drift"),
         (Pace(), "caution"),
         (PriorTerms(), "prior"),
         (Objective(), "priors"),
@@ -373,7 +358,7 @@ def test_paths_are_read_by_level_and_atoms_by_atom():
 def test_the_scales_of_a_model_are_told_apart_by_level():
     """Given as an array the scales are one for every level; ``finer`` is the sum of the
     squares of those of the finer levels, none after the last."""
-    model = Model(jx.asarray([0.5, 0.25, 0.125]), Gaussian(VARIANCE))
+    model = Model(jx.asarray([0.5, 0.25, 0.125]), Gaussian(VARIANCE), VARIANCE)
     assert isinstance(model.scales, PerLevel) and len(model.scales) == 3
     np.testing.assert_allclose(jnp.stack(tuple(model.scales)), [0.5, 0.25, 0.125])
     np.testing.assert_allclose(
@@ -591,7 +576,12 @@ def test_the_metric_takes_covectors_to_tangents_and_back(affine: bool):
         assert leaves(u).shape[0] == 3 * DIMENSION + 3 + 3 * DIMENSION * (DIMENSION + 1) + 3
 
 
-# -------------------------------------------------------------------------------- the walk
+# -------------------------------------------------------------------------------- the step
+def unrest(x: Point[Coordinates], info: EMStepInfo) -> float:
+    """``Sway.unrest`` of the one step from ``x`` that did ``info``."""
+    return float(Sway.none(x).after(info).unrest)
+
+
 @RULES
 def test_with_every_path_a_step_is_the_step_written_out(affine: bool):
     """One step without noise, with every path kept: ``x ← R(x − c dF / G)`` with ``dF`` and
@@ -599,14 +589,11 @@ def test_with_every_path_a_step_is_the_step_written_out(affine: bool):
     model, x, data = scene(2, 3, affine)
     terms, pace = PriorTerms(prior=0.7, dirichlet=1.3), Pace(caution=0.2, noise=0.0)
     exact = exactly(x, model, data, terms)
-    new, value = stepped(
-        begun(x), model, data, jx.key(0), Objective(terms), pace, Whole(), Diagonal()
-    )
+    new, info = EMStep(Objective(terms), Diagonal(), Whole(), pace)(x, model, data, jx.key(0))
     moved = retracted(Point(exact.shaped(exact.flat - 0.2 * exact.differential / exact.weight)))
-    np.testing.assert_allclose(leaves(new.point), leaves(moved), rtol=1e-8, atol=1e-11)
-    np.testing.assert_allclose(value, exact.value, rtol=1e-10)
-    np.testing.assert_allclose(new.time, 0.2, rtol=1e-12)
-    assert float(unrest(new)) == 0.0
+    np.testing.assert_allclose(leaves(new), leaves(moved), rtol=1e-8, atol=1e-11)
+    np.testing.assert_allclose(info.potential, exact.value, rtol=1e-10)
+    assert unrest(x, info) == 0.0
 
 
 @RULES
@@ -617,36 +604,52 @@ def test_with_every_path_the_drift_and_the_noise_are_those_written_out(affine: b
     model, x, data = scene(2, 3, affine)
     terms, pace = PriorTerms(prior=0.7, dirichlet=1.3), Pace(caution=jx.asarray(0.2), noise=1.0)
     exact = exactly(x, model, data, terms)
-    new, _ = stepped(begun(x), model, data, jx.key(0), Objective(terms), pace, Whole(), Diagonal())
+    new, info = EMStep(Objective(terms), Diagonal(), Whole(), pace)(x, model, data, jx.key(0))
     drift = -0.2 * exact.differential / exact.weight - 0.2 * exact.slope / exact.weight**2
-    np.testing.assert_allclose(leaves(new.sway.drift), drift, rtol=1e-7, atol=1e-10)
-    np.testing.assert_allclose(leaves(new.sway.variance), 0.4 / exact.weight, rtol=1e-9)
-    assert float(unrest(new)) > 0.0
-    assert float(unrest(rested(new))) == 0.0
-    assert not np.allclose(leaves(new.point), leaves(x))
+    np.testing.assert_allclose(leaves(info.drift), drift, rtol=1e-7, atol=1e-10)
+    np.testing.assert_allclose(leaves(info.variance), 0.4 / exact.weight, rtol=1e-9)
+    assert unrest(x, info) > 0.0
+    assert not np.allclose(leaves(new), leaves(x))
+
+
+type Swayed = tuple[Point[Coordinates], Sway]
+"""A point, and what the steps to it have done."""
+
+
+def steps_of(step: EMStep, model: Model, data: Array) -> Callable[[Swayed, PRNGKeyArray], Swayed]:
+    """The steps of ``step`` on ``data``, compiled: from a point over keys, one step a key;
+    the point and the sway after the last."""
+
+    def stepped(present: Swayed, key: PRNGKeyArray) -> tuple[Swayed, jx.Scalar]:
+        point, info = step(present[0], model, data, key)
+        return (point, present[1].after(info)), info.potential
+
+    def taken(first: Swayed, keys: PRNGKeyArray) -> Swayed:
+        return jx.scan(stepped, first, keys)[0]
+
+    return jx.compiled(taken)
 
 
 @RULES
 def test_steps_on_paths_found_anew(affine: bool):
-    """A block of steps with a beam, compiled: the trace is the potential each step was taken
-    from, the logits stay ``log w``, and without noise the potential falls."""
+    """Steps with a beam, in compiled code: the logits stay ``log w``, without noise the
+    potential falls, and with it the steps are numbers and have swayed the point."""
     model, x, data = scene(3, 3, affine)
-    terms, search = PriorTerms(), Beam(4, 8)
+    objective, search, keys = Objective(PriorTerms()), Beam(4, 8), jx.split_key(jx.key(0), 50)
 
-    def block(walk: Walk, pace: Pace) -> tuple[Walk, Array]:
-        return traced(walk, model, data, jx.key(0), Objective(terms), pace, search, 50, Diagonal())
+    def potential(point: Point[Coordinates]) -> float:
+        return float(objective.potential(point, model, expected(point, model, data, search)))
 
-    run = jx.compiled(block)
-    ended, trace = run(begun(x), Pace(noise=0.0))
-    first = Objective(terms).potential(x, model, expected(x, model, data, search))
-    np.testing.assert_allclose(trace[0], first, rtol=1e-10)
-    np.testing.assert_allclose(ended.time, 50 * 0.1, rtol=1e-12)
-    assert float(trace[-1]) < float(trace[0])
-    for given in logits(ended.point.value):
+    still = EMStep(objective, Diagonal(), search, Pace(noise=0.0))
+    ended, sway = steps_of(still, model, data)((x, Sway.none(x)), keys)
+    assert potential(ended) < potential(x) and float(sway.unrest) == 0.0
+    for given in logits(ended.value):
         np.testing.assert_allclose(jx.logsumexp(given), 0.0, atol=1e-10)
-    shaken, _ = run(begun(x), Pace())
-    assert bool(jnp.all(jnp.isfinite(leaves(shaken.point))))
-    assert float(unrest(shaken)) > 0.0
+    shaken, sway = steps_of(dataclasses.replace(still, pace=Pace()), model, data)(
+        (x, Sway.none(x)), keys
+    )
+    assert bool(jnp.all(jnp.isfinite(leaves(shaken))))
+    assert float(sway.unrest) > 0.0
 
 
 @RULES
@@ -661,19 +664,18 @@ def test_the_steps_keep_the_priors(affine: bool, noise: float, dirichlet: float)
         PriorTerms(dirichlet=dirichlet),
         Pace(caution=0.1, noise=noise),
     )
+    step = EMStep(Objective(terms), Diagonal(), Whole(), pace)
 
-    def advanced(present: Walk, key: PRNGKeyArray) -> tuple[Walk, Point[Coordinates]]:
-        after, _ = stepped(present, hot, data, key, Objective(terms), pace, Whole(), Diagonal())
-        return after, after.point
+    def advanced(
+        present: Point[Coordinates], key: PRNGKeyArray
+    ) -> tuple[Point[Coordinates], Point[Coordinates]]:
+        after = step(present, hot, data, key)[0]
+        return after, after
 
-    def warmed(walk: Walk) -> Walk:
-        objective = Objective(terms)
-        return traced(walk, hot, data, jx.key(3), objective, pace, Whole(), 5000, Diagonal())[0]
-
-    def visited(first: Walk, keys: PRNGKeyArray) -> Point[Coordinates]:
+    def visited(first: Point[Coordinates], keys: PRNGKeyArray) -> Point[Coordinates]:
         return jx.scan(advanced, first, keys)[1]
 
-    start = jx.compiled(warmed)(begun(x))
+    start = steps_of(step, hot, data)((x, Sway.none(x)), jx.split_key(jx.key(3), 5000))[0]
     seen = jx.compiled(visited)(start, jx.split_key(jx.key(4), 200000))
     rooms = 3
     exact = (rooms - 1) / (rooms**2 * (rooms * dirichlet / noise + 1))
@@ -699,132 +701,165 @@ def test_the_logits_are_brought_back_to_the_logarithms_of_the_weights():
 
 
 # ----------------------------------------------------------------------------- a fit
-def sampler_of(noise: float, steps: int = 5) -> Sampler:
-    pace = Pace(caution=jx.asarray(0.1), noise=jx.asarray(noise))  # arrays, as a run gives
-    return Sampler(Objective(), pace, Whole(), steps)
-
-
 def test_the_temperatures_of_a_cooling_fall_by_a_fixed_factor_and_end_at_the_cold_one():
+    cooling = Cooling(hot=10.0, cold=1.0, step=0.5)
+    assert int(cooling.last) == 4
     np.testing.assert_allclose(
-        Cooling(hot=10.0, cold=1.0, step=0.5).temperatures(), [10.0, 5.0, 2.5, 1.25, 1.0]
+        [cooling.at(jx.asarray(index)) for index in range(6)], [10.0, 5.0, 2.5, 1.25, 1.0, 1.0]
     )
-    assert Cooling(hot=0.5, cold=1.0).temperatures() == (1.0,)
+    below = Cooling(hot=0.5, cold=1.0)
+    assert int(below.last) == 0 and float(below.at(jx.asarray(0))) == 1.0
 
 
-def test_heated_data_have_noise_of_the_variance_t_less_their_own():
-    data, blur = jx.ones((4, 2)), jx.asarray(np.arange(8.0).reshape(4, 2))
-    heated = Heated(data, blur, 0.25, Gaussian(1.0))
-    np.testing.assert_allclose(heated.at(1.25), data + blur)
-    np.testing.assert_allclose(heated.at(0.25), data)
-    assert Heated(data, None, 0.25, Gaussian(1.0)).at(1.25) is data
-    np.testing.assert_allclose(Heated(data, blur, 0.0, Gaussian(1.0)).at(4.0), data + 2.0 * blur)
+def test_a_model_sees_data_with_noise_of_the_variance_t_less_their_own():
+    law, values, key = Gaussian(0.25), jx.ones((4, 2)), jx.key(5)
+    data, blur = law.observed(values), law.drawn(key, values)
+    model = Model.geometric(2, law)
+    np.testing.assert_allclose(model.at(1.25).noised(data, key), values + blur)
+    np.testing.assert_array_equal(model.noised(data, key), values)
+    exact = Model.geometric(2, Gaussian(0.0))
+    np.testing.assert_allclose(exact.at(4.0).noised(data, key), values + 2.0 * blur)
 
 
-def test_a_settling_goes_on_until_at_rest_or_out_of_blocks_or_not_a_number():
-    walk = begun(scattered(jx.key(0), 2, 2, False))
-    rule = Settle(fall=1.0, rest=4.0, most=3)
+# ------------------------------------------------------------------- the rule of a cooling
+def did(
+    x: Point[Coordinates], drift: float, variance: float = 1.0, potential: float = 0.0
+) -> EMStepInfo:
+    """A step from ``potential`` that moved every coordinate by ``drift`` with noise of
+    ``variance``."""
 
-    def after(blocks: int, potential: float, fell: float, restless: float) -> Settling:
-        return Settling(walk, *(jx.asarray(v) for v in (blocks, potential, fell, restless)))
+    def filled(value: float) -> Coordinates:
+        return jx.tree_pair(lambda given, _: 0.0 * given + value, x.value, x.value)
 
-    assert bool(Settling.at(walk).unfinished(rule))
-    assert bool(after(1, 5.0, 2.0, 0.0).unfinished(rule))  # still falling
-    assert bool(after(1, 5.0, 0.5, 9.0).unfinished(rule))  # still drifting
-    assert not bool(after(1, 5.0, 0.5, 3.0).unfinished(rule))  # at rest
-    assert not bool(after(3, 5.0, 2.0, 0.0).unfinished(rule))  # out of blocks
-    assert not bool(after(1, jnp.nan, jnp.nan, 0.0).unfinished(rule))
-    assert not bool(after(1, jnp.nan, jnp.nan, 0.0).finite)
-
-
-@RULES
-def test_one_block_of_a_settling_is_a_block_of_the_walk(affine: bool):
-    model, x, data = scene(2, 3, affine)
-    sampler, key = sampler_of(noise=1.0), jx.key(3)
-    settling = sampler.settled(begun(x), model, data, key, Settle(most=1))
-    walk, trace = traced(
-        begun(x),
-        model,
-        data,
-        jx.fold_key(key, 0),
-        sampler.objective,
-        sampler.pace,
-        Whole(),
-        5,
-        Diagonal(),
+    return EMStepInfo(
+        jx.asarray(potential), jx.asarray(0.0), Tangent(filled(drift)), filled(variance)
     )
-    assert int(settling.blocks) == 1
-    np.testing.assert_allclose(leaves(settling.walk.point), leaves(walk.point), rtol=1e-12)
-    np.testing.assert_allclose(settling.potential, jnp.mean(trace), rtol=1e-12)
-    np.testing.assert_allclose(settling.unrest, unrest(walk), rtol=1e-12)
-    assert float(settling.walk.time) == 0.0 and not bool(settling.unfinished(Settle(most=1)))
 
 
-@RULES
-def test_without_noise_a_walk_settles_where_the_potential_no_longer_falls(affine: bool):
-    model, x, data = scene(2, 3, affine)
-    rule = Settle(fall=1e-3, most=400)
-    settling = sampler_of(noise=0.0).settled(begun(x), model, data, jx.key(0), rule)
-    assert bool(settling.settled(rule)) and 1 < int(settling.blocks) < 400
-    assert 0.0 <= float(settling.fell) <= 1e-3 and float(settling.unrest) == 0.0
+def scored_at(score: float) -> EvalInfo:
+    """A score with no reference beside it."""
+    return EvalInfo(jx.asarray(score), jx.asarray(np.inf))
 
 
-def test_a_cooling_settles_the_walk_at_every_temperature_in_turn():
+def cooling_of(
+    x: Point[Coordinates],
+    hot: float = 10.0,
+    block: int = 200,
+    most: int = 200,
+    patience: int = 0,
+) -> Annealing:
+    rest = Rest(block=block, most=most)
+    return Annealing.begun(x, jx.key(0), Cooling(hot, 1.0, 0.5), rest, patience)
+
+
+def test_an_annealing_passes_the_temperatures_of_a_cooling_and_is_then_over():
+    """With one block of one step a temperature: hot to cold, and no step after."""
+    x, score = scattered(jx.key(0), 2, 2, False), scored_at(0.0)
+    annealing, passed = cooling_of(x, block=1, most=1), list[float]()
+    while bool(annealing.unfinished):
+        passed.append(float(annealing.t))
+        annealing = annealing.next(did(x, 0.0), score)
+    np.testing.assert_allclose(passed, [10.0, 5.0, 2.5, 1.25, 1.0], rtol=1e-12)
+    assert int(annealing.taken) == len(passed)
+    assert float(cooling_of(x, hot=0.5).t) == 1.0 and int(cooling_of(x, hot=0.5).cooling.last) == 0
+
+
+def test_an_annealing_is_at_rest_at_the_end_of_a_block_that_fell_and_swayed_little():
+    """Blocks of two steps.  The first at a temperature is never the last; one whose mean
+    potential fell by more than ``fall``, or over which the drift was more than ``within``
+    deviations of the noise, is not; and after ``most`` it is whatever they are.  At rest the
+    sums start again and the temperature falls."""
+    x, score = scattered(jx.key(0), 2, 2, False), scored_at(0.0)
+
+    def taken(annealing: Annealing, *steps: EMStepInfo) -> Annealing:
+        for step in steps:
+            annealing = annealing.next(step, score)
+        return annealing
+
+    def at(potential: float, drift: float = 1.0) -> EMStepInfo:
+        return did(x, drift, potential=potential)
+
+    begun = cooling_of(x, block=2, most=4)
+    one = taken(begun, at(10.0))
+    np.testing.assert_allclose(one.stay.sway.unrest, 1.0, rtol=1e-12)
+    assert not bool(one.evaluates(at(8.0)))  # the first block
+    first = taken(one, at(8.0))
+    assert int(first.stay.index) == 0 and int(first.stay.since) == 2
+    assert float(first.stay.before) == 9.0 and float(first.stay.sway.unrest) == 0.0
+    fallen = taken(first, at(8.0))
+    assert not bool(fallen.evaluates(at(6.0)))  # fell by 2
+    assert bool(fallen.evaluates(at(9.9)))  # fell by 0.05, swayed √2
+    assert not bool(fallen.evaluates(at(9.9, drift=20.0)))
+    cooled = taken(fallen, at(9.9))
+    assert int(cooled.stay.index) == 1 and int(cooled.stay.since) == 0 and int(cooled.taken) == 4
+    assert float(cooled.t) == 5.0 and not np.isfinite(float(cooled.stay.before))
+    restless = taken(first, *(at(9.0, drift=20.0) for _ in range(5)))
+    assert int(restless.stay.index) == 0 and int(restless.stay.since) == 7
+    assert bool(restless.evaluates(at(9.0, drift=20.0)))  # the fourth block
+
+
+def test_an_annealing_is_over_when_the_score_has_not_bettered_its_best():
+    x = scattered(jx.key(0), 2, 2, False)
+    annealing = cooling_of(x, hot=1e6, block=1, most=1, patience=2)
+    for score in (3.0, 2.0, 2.5):
+        annealing = annealing.next(did(x, 0.0), scored_at(score))
+    assert float(annealing.scored.best) == 2.0 and int(annealing.scored.worse) == 1
+    assert bool(annealing.unfinished)
+    assert not bool(annealing.next(did(x, 0.0), scored_at(2.0)).unfinished)
+    assert int(annealing.next(did(x, 0.0), scored_at(1.0)).scored.worse) == 0
+    moving = cooling_of(x, block=1).next(did(x, 20.0), scored_at(-100.0))
+    assert not np.isfinite(float(moving.scored.best)) and int(moving.scored.worse) == 0
+
+
+def test_an_annealing_gives_every_step_its_key():
+    x, score = scattered(jx.key(0), 2, 2, False), scored_at(0.0)
+    annealing = cooling_of(x)
+    after = jx.compiled(Annealing.next)(annealing, did(x, 1.0), score)
+    assert not np.array_equal(jax.random.key_data(annealing.key), jax.random.key_data(after.key))
+    np.testing.assert_array_equal(
+        jax.random.key_data(after.key), jax.random.key_data(annealing.next(did(x, 1.0), score).key)
+    )
+
+
+def test_an_evaluation_is_the_mean_of_what_the_e_step_finds_and_moves_nothing():
     model, x, data = scene(2, 3, False)
-    cooling = Cooling(hot=4.0 * VARIANCE, cold=VARIANCE, step=0.5)
-    blur = jx.normal(jx.key(5), data.shape, data.dtype)
-    stages = list(
-        annealed(
-            sampler_of(noise=1.0),
-            begun(x),
-            model,
-            Heated(data, blur, VARIANCE, Gaussian(VARIANCE)),
-            cooling,
-            Settle(most=2),
-            jx.key(1),
-        )
-    )
-    assert [stage.temperature for stage in stages] == list(cooling.temperatures())
-    assert [float(stage.model.seen.temperature) for stage in stages] == list(cooling.temperatures())
-    assert [stage.taken for stage in stages] == list(
-        np.cumsum([5 * int(stage.settling.blocks) for stage in stages])
-    )
-    assert stages[-1].batch is data or np.array_equal(stages[-1].batch, data)
-    again = sampler_of(noise=1.0).settled(
-        stages[0].settling.walk, stages[1].model, stages[1].batch, jx.split_key(jx.key(1), 3)[1],
-        Settle(most=2),
-    )  # fmt: skip
+    found = expected(x, model, data, Whole())
+    alone = Evaluation[RealData](Whole(), None)
+    evaluated = jx.compiled(alone)(x, model, RealData(data))
+    np.testing.assert_allclose(evaluated.score, -jnp.mean(found.log_likelihood), rtol=1e-12)
+    assert bool(evaluated.made) and not bool(EvalInfo.none().made)
+    assert not np.isfinite(float(evaluated.reference))
+    assert float(alone(x, model.at(2.0), RealData(data)).score) != float(evaluated.score)
+
+
+def test_an_evaluation_scores_its_reference_at_the_temperature_of_the_point():
+    """The reference has a model of its own, here of another depth; it is scored on the same
+    data at the temperature the point is scored at."""
+    model, x, data = scene(2, 3, False)
+    deeper, truth, _ = scene(3, 2, False, seed=4)
+    beside = Evaluation(Whole(), (truth, deeper))
+    evaluated = beside(x, model.at(2.0), RealData(data))
+    alone = Evaluation[RealData](Whole(), None)
     np.testing.assert_allclose(
-        leaves(again.walk.point), leaves(stages[1].settling.walk.point), rtol=1e-9
+        evaluated.score, alone(x, model.at(2.0), RealData(data)).score, rtol=1e-12
     )
+    np.testing.assert_allclose(
+        evaluated.reference, alone(truth, deeper.at(2.0), RealData(data)).score, rtol=1e-12
+    )
+    same = Evaluation(Whole(), (x, model))(x, model, RealData(data))
+    np.testing.assert_allclose(same.score, same.reference, rtol=1e-12)
 
 
-def test_a_cooling_stops_where_the_potential_is_no_number():
-    model, x, data = scene(2, 3, False)
-    stages = annealed(
-        sampler_of(noise=1.0),
-        begun(x),
-        model,
-        Heated(data.at[0, 0].set(jnp.nan), None, VARIANCE, Gaussian(VARIANCE)),
-        Cooling(VARIANCE, VARIANCE),
-        Settle(),
-        jx.key(1),
-    )
+def test_a_step_that_is_no_number_is_refused():
+    x = scattered(jx.key(0), 2, 2, False)
+    sound = did(x, 1.0)
+    assert sound.checked() is sound
     with pytest.raises(FloatingPointError):
-        next(stages)
-
-
-def test_the_best_stage_is_kept_and_the_stages_since_counted():
-    model, x, data = scene(2, 3, False)
-    stage = Stage(1.0, model, data, Settling.at(begun(x)), 0, Pace())
-    other = Stage(0.5, model, data, Settling.at(begun(x)), 0, Pace())
-    best = Best.none()
-    assert not best.spent(1)
-    best = best.given(stage, 3.0)
-    assert best.stage is stage and best.worse == 0 and not best.spent(1)
-    best = best.given(other, 3.0).given(other, 4.0)
-    assert best.stage is stage and best.score == 3.0 and best.worse == 2
-    assert best.spent(2) and not best.spent(3)
-    assert best.given(other, 2.0).stage is other
+        dataclasses.replace(sound, potential=jx.asarray(np.nan)).checked()
+    with pytest.raises(FloatingPointError):
+        dataclasses.replace(sound, potential=jx.asarray(np.inf)).checked()
+    with pytest.raises(FloatingPointError):
+        did(x, float("nan")).checked()
 
 
 # ---------------------------------------------------------------------- the metric in blocks
@@ -926,23 +961,9 @@ def test_a_step_in_blocks_without_noise_is_the_one_written_out(affine: bool):
     objective, pace = Objective(terms), Pace(caution=0.2, noise=0.0)
     found = expected(x, model, data, Whole())
     xi = differential(lambda held: objective(held, model, found, data), x)[1]
-    new, _ = stepped(begun(x), model, data, jx.key(0), objective, pace, Whole(), Blocks())
+    new, _ = EMStep(objective, Blocks(), Whole(), pace)(x, model, data, jx.key(0))
     moved = retracted(x + Tangent((-0.2) * blocks.sharp(xi).value))
-    np.testing.assert_allclose(leaves(new.point), leaves(moved), rtol=1e-8, atol=1e-11)
-
-
-def test_a_settling_takes_its_steps_in_the_metric_of_its_sampler():
-    model, x, data = scene(2, 3, True)
-    pace = Pace(caution=jx.asarray(0.1), noise=jx.asarray(1.0))
-    sampler = Sampler(Objective(), pace, Whole(), 5, Blocks())
-
-    def settle(walk: Walk, key: PRNGKeyArray) -> Settling:
-        return sampler.settled(walk, model, data, key, Settle(most=2))
-
-    settled = jx.compiled(settle)
-    settling = settled(begun(x), jx.key(3))
-    assert int(settling.blocks) == 2 and bool(settling.finite)
-    assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in jx.tree_leaves(settling.walk.point))
+    np.testing.assert_allclose(leaves(new), leaves(moved), rtol=1e-8, atol=1e-11)
 
 
 # --------------------------------------------------------------------------- the stiffness
@@ -973,33 +994,6 @@ def test_the_stiffest_direction_is_that_of_the_whole_matrices(fisher: Fisher):
     np.testing.assert_allclose(seen, exact, rtol=1e-6)
     few = stiffest(x, model, found, data, objective, fisher, jx.key(5), 12)
     assert 0.8 * exact < float(few) <= exact * (1 + 1e-9)
-
-
-def test_a_stride_gives_every_temperature_its_pace_and_its_time():
-    """``c = κ · 2 / λ`` and no more than the most; whole blocks that take the time; and a
-    cooling with a stride takes those blocks at every temperature, at the pace it reports."""
-    stride = Stride(share=0.5, most=0.3, time=1.0, products=6)
-    assert float(stride.pace(10.0, 1.0).caution) == 0.1
-    assert float(stride.pace(1.0, 1.0).caution) == 0.3 == float(stride.pace(-1.0, 1.0).caution)
-    assert stride.blocks(Pace(0.1), 5, 9) == 2 and stride.blocks(Pace(0.3), 5, 9) == 1
-    assert stride.blocks(Pace(0.001), 5, 9) == 9
-    model, x, data = scene(2, 3, True)
-    stages = list(
-        annealed(
-            sampler_of(1.0),
-            begun(x),
-            model,
-            Heated(data, None, 0.0, Gaussian(VARIANCE)),
-            Cooling(VARIANCE, VARIANCE / 2.0, 0.25),
-            Settle(),
-            jx.key(2),
-            stride,
-        )
-    )
-    for stage in stages:
-        caution = float(stage.pace.caution)
-        assert 0.0 < caution <= 0.3
-        assert int(stage.settling.blocks) == stride.blocks(stage.pace, 5, 200)
 
 
 @pytest.mark.skipif(

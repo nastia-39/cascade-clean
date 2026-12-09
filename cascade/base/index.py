@@ -10,7 +10,7 @@ A structure takes the index it is numbered by and no other:
     PerLevel[T]    one ``T`` for every level, read with a ``LevelIdx``
     Paths          for every path the atom it takes on every level; read with a ``LevelIdx``
                    it gives the ``AtomIdx`` of that level
-    the atoms      (``cascade.euclidean``) are read with an ``AtomIdx``
+    the atoms      (``cascade.density.euclidean``) are read with an ``AtomIdx``
 
 A ``LevelIdx`` is had from a ``PerLevel`` (``items``), which knows how many levels there are:
 none is made by arithmetic, and the level after the last is ``None`` (``after``), not a number.
@@ -24,8 +24,8 @@ from typing import NewType
 import equinox as eqx
 from jax import Array
 
-from cascade import jx
-from cascade.geometry import Frozen
+from cascade.base import jx
+from cascade.base.geometry import Frozen
 
 __all__ = ["AtomIdx", "LevelIdx", "Paths", "PerLevel"]
 

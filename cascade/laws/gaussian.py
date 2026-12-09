@@ -1,7 +1,7 @@
 """The Gaussian law of a datum: ``y = x_L + √t ξ``, ``ξ ~ N(0, I_d)`` (CLAUDE.md §1).
 
 Its amount is the precision ``1 / t``, and the temperature is the variance of the kernel
-``k_t``.  The process of ``cascade.observation`` is a Brownian motion with the drift ``x``; the
+``k_t``.  The process of ``cascade.laws.observation`` is a Brownian motion with the drift ``x``; the
 datum here is that process over its time, ``Y_a / a``, so that it is the endpoint with noise at
 every temperature, and a datum of the variance ``σ²`` is made into one of the variance ``t`` by
 adding noise of the variance ``t − σ²``: the heat flow.
@@ -12,20 +12,23 @@ from __future__ import annotations
 import math
 
 import jax.numpy as jnp
-import numpy as np
-import numpy.typing as npt
 from jax import Array
 from jaxtyping import PRNGKeyArray
 
-from cascade import jx
-from cascade.observation import Observation
-from cascade.riemannian import Derivatives
+from cascade.base import jx
+from cascade.base.jx import Scalar
+from cascade.base.riemannian import Derivatives
+from cascade.laws.data import RealData
+from cascade.laws.observation import Observation
 
 __all__ = ["Gaussian"]
 
 
-class Gaussian(Observation):
+class Gaussian(Observation[RealData]):
     """``y ~ N(x, t I)``: the density ``k_t(y − x)``."""
+
+    def observed(self, values: Array) -> RealData:
+        return RealData(values)
 
     def log_density(self, datum: Array, endpoint: Array) -> Array:
         """``−|y − x|² / 2t − (d/2) log 2πt``."""
@@ -53,15 +56,20 @@ class Gaussian(Observation):
         """A standard normal draw for every coordinate."""
         return jx.normal(key, data.shape, data.dtype)
 
-    def noised(self, data: Array, draw: Array, cold: float) -> Array:
+    def judged(self, temperature: float | Scalar) -> float | Scalar:
+        """``temperature``: the kernel ``k_t`` on the data as they are, whose ``−log p`` is
+        least where ``t`` is the noise the data have."""
+        return temperature
+
+    def noised(self, data: Array, draw: Array, cold: float | Scalar) -> Array:
         """``data + √(t − σ²) · draw``, ``σ² = cold``."""
-        return data + math.sqrt(max(float(self.temperature) - cold, 0.0)) * draw
+        return data + jnp.sqrt(jnp.maximum(self.temperature - cold, 0.0)) * draw
 
     def sample(self, key: PRNGKeyArray, endpoint: Array) -> Array:
         """``x + √t ξ``."""
         noise = jx.normal(key, endpoint.shape, endpoint.dtype)
         return endpoint + jnp.sqrt(self.temperature) * noise
 
-    def wide(self, data: npt.NDArray[np.float64]) -> float:
+    def wide(self, data: Array) -> Scalar:
         """The largest eigenvalue of the covariance of the data."""
         return self.spread(data)

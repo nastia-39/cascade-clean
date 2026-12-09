@@ -5,10 +5,10 @@ The index is the table of the runs (status, timing, what each ran, its scores, t
 it is in), each row leading to the run's page: the settings, a row of tiles, three plots over
 the temperatures (``−ℓ`` on the data with the held-out score, the temperature, the atoms of
 every level), the animation (the fit drawn over the data and the truth, one frame per fit
-kept; ``cascade.frames``) and the evaluation.  An experiment's page compares its runs.
+kept; ``cascade.record.frames``) and the evaluation.  An experiment's page compares its runs.
 
 The rows are embedded as JSON and drawn in the browser with Plotly, which the page loads from
-its CDN.  A page asks ``cascade.dashboard`` for more while a run is going.  Light and dark
+its CDN.  A page asks ``cascade.record.dashboard`` for more while a run is going.  Light and dark
 follow the system.
 """
 
@@ -208,14 +208,14 @@ function floorRatio(run, t) { return run.sigma ? t / (run.sigma * run.sigma) : n
 function fmtR(v) { return v >= 1e4 || v < 0.1 ? v.toExponential(1) : v.toPrecision(2); }
 function quality(v) { return v == null ? "" : v < 0.1 ? "q-good" : v < 0.5 ? "q-ok" : "q-bad"; }
 
-function layout(ylog, ytitle) {
+function layout(ylog, ytitle, xtitle = "step") {
   const grid = css("--border"), muted = css("--muted");
   const axis = {gridcolor: grid, zerolinecolor: grid, linecolor: css("--border-strong"), tickfont: {size: 11, color: muted}, automargin: true};
   return {
     paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
     font: {family: getComputedStyle(document.body).fontFamily, size: 12, color: css("--text")},
     margin: {l: 56, r: 12, t: 6, b: 36},
-    xaxis: {...axis, title: {text: "step", font: {size: 11, color: muted}}},
+    xaxis: {...axis, title: {text: xtitle, font: {size: 11, color: muted}}},
     yaxis: {...axis, type: ylog ? "log" : "linear", title: {text: ytitle, font: {size: 11, color: muted}}},
     legend: {orientation: "h", x: 1, xanchor: "right", y: 1.02, yanchor: "bottom", font: {size: 11, color: muted}, bgcolor: "rgba(0,0,0,0)"},
     hovermode: "closest",
@@ -223,17 +223,21 @@ function layout(ylog, ytitle) {
   };
 }
 
-// the held-out score: on the last step of every scored chunk (null elsewhere)
+// what the number of a row counts: steps of the fit, or (the fits of the earlier script, one
+// row a temperature) temperatures
+function rowWord(run) { return run.stepwise ? "step" : "temperature"; }
+
+// the held-out score: of the rows that were scored (null elsewhere), against their number
 function evalSeries(run) {
   const x = [], y = [];
-  run.steps.forEach((s, i) => { if (s.eval_nll != null) { x.push(i); y.push(s.eval_nll / run.dim); } });
+  run.steps.forEach(s => { if (s.eval_nll != null) { x.push(s.seq); y.push(s.eval_nll / run.dim); } });
   return {x, y};
 }
 
 function evalTrace(run) {
   return {...evalSeries(run), mode: "lines+markers", type: "scatter", name: "held-out −ℓ/(N·d)",
     line: {width: 1.6, color: css("--eval")}, marker: {size: 4, color: css("--eval")},
-    hovertemplate: "step %{x}<br>held-out −ℓ/(N·d) %{y:.5f}<extra></extra>"};
+    hovertemplate: `${rowWord(run)} %{x}<br>held-out −ℓ/(N·d) %{y:.5f}<extra></extra>`};
 }
 
 function tiles(id) {
@@ -244,7 +248,9 @@ function tiles(id) {
   const tile = (label, value, hint = "", cls = "") =>
     `<div class="tile"><div class="label">${label}</div><div class="value ${cls}">${value}</div><div class="hint">${hint}</div></div>`;
   el.innerHTML = [
-    tile("Steps", s.length.toLocaleString(), last ? `${new Set(s.map(x => x.seq)).size} chunks` : ""),
+    run.stepwise
+      ? tile("Steps", last ? last.seq.toLocaleString() : "0", `${s.length.toLocaleString()} rows kept`)
+      : tile("Temperatures", s.length.toLocaleString(), "one row each"),
     last && run.sigma
       ? tile("Read-out time t, vs noise σ²", `10<sup>${Math.log10(floorRatio(run, last.t)).toFixed(1)}</sup> σ²`,
           `${Math.log10(floorRatio(run, last.t)).toFixed(1)} decades above the floor (from ${Math.log10(floorRatio(run, s[0].t)).toFixed(1)})`
@@ -263,29 +269,29 @@ function tiles(id) {
 }
 
 function draw(id) {
-  const run = RUNS[id], idx = run.steps.map((_, i) => i), cfg = {responsive: true, displaylogo: false, displayModeBar: "hover"};
+  const run = RUNS[id], idx = run.steps.map(s => s.seq), word = rowWord(run), cfg = {responsive: true, displaylogo: false, displayModeBar: "hover"};
   Plotly.newPlot(`nll${id}`, [{x: idx, y: run.steps.map(s => s.nll / run.dim), mode: "lines", type: "scatter", name: "−ℓ/(N·d)",
-    line: {width: 1.6, color: css("--nll")}, hovertemplate: "step %{x}<br>−ℓ/(N·d) %{y:.5f}<extra></extra>"},
-    evalTrace(run)], layout(false, "−ℓ / (N·d)"), cfg);
+    line: {width: 1.6, color: css("--nll")}, hovertemplate: `${word} %{x}<br>−ℓ/(N·d) %{y:.5f}<extra></extra>`},
+    evalTrace(run)], layout(false, "−ℓ / (N·d)", word), cfg);
   const floor = run.sigma ? run.sigma * run.sigma : null;
   Plotly.newPlot(`t${id}`, [{x: idx, y: run.steps.map(s => s.t), mode: "lines", type: "scatter", name: "t",
     line: {width: 1.6, color: css("--temp")}, fill: "tozeroy", fillcolor: css("--temp") + "14",
     customdata: run.steps.map(s => floor ? Math.log10(s.t / floor) : null),
-    hovertemplate: floor ? "step %{x}<br>t %{y:.4g}<br>%{customdata:.1f} decades above σ²<extra></extra>"
-                         : "step %{x}<br>t %{y:.4g}<extra></extra>"}],
-    {...layout(true, "t"), showlegend: false,
+    hovertemplate: floor ? `${word} %{x}<br>t %{y:.4g}<br>%{customdata:.1f} decades above σ²<extra></extra>`
+                         : `${word} %{x}<br>t %{y:.4g}<extra></extra>`}],
+    {...layout(true, "t", word), showlegend: false,
      shapes: floor ? [{type: "line", xref: "paper", x0: 0, x1: 1, y0: floor, y1: floor,
        line: {color: css("--muted"), width: 1, dash: "dash"}}] : [],
      annotations: floor ? [{xref: "paper", x: 1, xanchor: "right", y: Math.log10(floor), yanchor: "bottom",
        text: "σ², the noise floor", showarrow: false, font: {size: 11, color: css("--muted")}}] : []}, cfg);
   Plotly.newPlot(`alive${id}`, [...Array(run.levels).keys()].map(l => ({x: idx, y: run.steps.map(s => s.alive[l]),
     mode: "lines", type: "scatter", name: `level ${l}`, line: {shape: "hv", width: 2, color: LEVEL_COLORS[l % LEVEL_COLORS.length]},
-    hovertemplate: `level ${l}: %{y} alive<extra></extra>`})), layout(false, "atoms"), cfg);
+    hovertemplate: `level ${l}: %{y} alive<extra></extra>`})), layout(false, "atoms", word), cfg);
   tiles(id);
 }
 
 function append(id, steps) {
-  const run = RUNS[id], n0 = run.steps.length, idx = steps.map((_, i) => n0 + i);
+  const run = RUNS[id], idx = steps.map(s => s.seq);
   run.steps.push(...steps);
   if (steps.length) {
     Plotly.extendTraces(`nll${id}`, {x: [idx], y: [steps.map(s => s.nll / run.dim)]}, [0]);
@@ -828,11 +834,11 @@ function dynShow(id, k) {
   const i = stepIndexAt(run, f.seq), st = i >= 0 ? run.steps[i] : null;
   const alive = f.levels.map(l => l.w.filter(w => w > 0).length).join(" · ");
   document.getElementById(`info${id}`).innerHTML =
-    `frame <b>${k + 1}</b>/${D.frames.length} · ${f.final ? "final" : `seq ${f.seq}`} · t <b>${fmtT(f.t)}</b>` +
+    `frame <b>${k + 1}</b>/${D.frames.length} · ${f.final ? "final" : `${rowWord(run)} ${f.seq}`} · t <b>${fmtT(f.t)}</b>` +
     (st ? ` · −ℓ/(N·d) <b>${(st.nll / run.dim).toFixed(4)}</b>` : "") + ` · alive <b>${alive}</b>` + (f.born ? ` · <span style="color: var(--good)">birth</span>` : "");
   document.getElementById(`scrub${id}`).value = k;
   if (i >= 0 && document.getElementById(`nll${id}`).data)
-    Plotly.relayout(`nll${id}`, {shapes: [{type: "line", x0: i, x1: i, y0: 0, y1: 1, yref: "paper", line: {color: css("--accent"), width: 1.2, dash: "dot"}}]});
+    Plotly.relayout(`nll${id}`, {shapes: [{type: "line", x0: st.seq, x1: st.seq, y0: 0, y1: 1, yref: "paper", line: {color: css("--accent"), width: 1.2, dash: "dot"}}]});
 }
 
 function dynSubsample(id) {   // the shown frames: every (stride / stride0)-th of the loaded ones, births and the final point kept
@@ -1011,10 +1017,10 @@ function drawExperiment() {
   Plotly.react("x_train", XRUNS.map((r, i) => ({x: r.t, y: r.nll, mode: "lines", type: "scatter", name: r.label,
     line: {width: 1.4, color: runColor(i)}, hovertemplate: `${r.label}<br>t %{x:.3g}<br>−ℓ/(N·d) %{y:.4f}<extra></extra>`})), lay("−ℓ / (N·d)", false), cfg);
   const floor = XRUNS.find(r => r.floor)?.floor;
-  const tl = layout(true, "t"); tl.showlegend = true; tl.legend = {orientation: "h", y: 1.12}; tl.margin.t = 28;
+  const tl = layout(true, "t", "row kept"); tl.showlegend = true; tl.legend = {orientation: "h", y: 1.12}; tl.margin.t = 28;
   if (floor) tl.shapes = [{type: "line", xref: "paper", x0: 0, x1: 1, y0: floor, y1: floor, line: {color: css("--muted"), width: 1, dash: "dash"}}];
   Plotly.react("x_t", XRUNS.map((r, i) => ({x: r.t.map((_, k) => k), y: r.t, mode: "lines", type: "scatter", name: r.label,
-    line: {width: 1.6, color: runColor(i)}, hovertemplate: `${r.label}<br>step %{x}<br>t %{y:.3g}<extra></extra>`})), tl, cfg);
+    line: {width: 1.6, color: runColor(i)}, hovertemplate: `${r.label}<br>row %{x}<br>t %{y:.3g}<extra></extra>`})), tl, cfg);
   // alive atoms: one small panel per level, every run in its colour
   const levels = Math.max(...XRUNS.map(r => r.alive.length ? r.alive[0].length : 0));
   const cols = Math.min(5, levels), rows = Math.ceil(levels / cols), traces = [];
@@ -1053,7 +1059,7 @@ STRIDES = (1, 2, 5, 10, 20, 50, 100)  # the animation's stride choices (in step 
 MAX_FRAMES = 400  # the animation starts at the stride that loads at most about this many
 PER_DIM = ("train", "eval", "target", "last_train", "last_eval")
 
-# The flags of ``run.py`` grouped by what each one sets, shown under the group's own names (the
+# The flags of ``fit.py`` grouped by what each one sets, shown under the group's own names (the
 # flag on hover): (group, what it is, entries of (flag, name, value → word)).  Flags not listed
 # land in "other"; a flag not set, or a switch that is off, is not shown.
 PARAM_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, dict[Any, str]], ...]], ...] = (
@@ -1082,7 +1088,7 @@ PARAM_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, dict[Any, str]], ...]]
     ),
     (
         "fit",
-        "the cascade fitted (cascade.model)",
+        "the cascade fitted (cascade.density.model)",
         (
             ("atoms", "Q", {}),
             ("levels", "levels", {0: "the truth's"}),
@@ -1091,7 +1097,7 @@ PARAM_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, dict[Any, str]], ...]]
     ),
     (
         "paths",
-        "the paths a datum has (cascade.search)",
+        "the paths a datum has (cascade.density.search)",
         (
             ("paths", "S", {}),
             ("width", "W", {0: "2 S"}),
@@ -1100,12 +1106,12 @@ PARAM_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, dict[Any, str]], ...]]
     ),
     (
         "potential",
-        "the weights of the priors in the potential (cascade.objective)",
+        "the weights of the priors in the potential (cascade.density.objective)",
         (("prior", "γ", {}), ("dirichlet", "α", {})),
     ),
     (
         "step",
-        "one step of the walk (cascade.walk)",
+        "one step of the walk (cascade.dynamics.em_step)",
         (
             ("caution", "c", {}),
             ("noise", "ε", {}),
@@ -1116,11 +1122,12 @@ PARAM_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, dict[Any, str]], ...]]
     ),
     (
         "settling",
-        "when the walk at one temperature is taken to be at rest (cascade.annealing)",
+        "when the walk at one temperature is taken to be at rest (cascade.dynamics.annealing)",
         (
             ("steps", "steps", {}),
             ("settle", "settle", {}),
             ("rest", "rest", {}),
+            ("least", "least", {}),
             ("most", "most", {}),
         ),
     ),
@@ -1131,11 +1138,16 @@ PARAM_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, dict[Any, str]], ...]]
             ("hot", "hot", {}),
             ("step", "step", {}),
             ("stop", "stop", {0: "at the data's t"}),
+            ("patience", "patience", {0: "none"}),
             ("noised", "data", {True: "noised"}),
             ("sigma_unknown", "σ", {True: "unknown"}),
         ),
     ),
-    ("run", "how it was run", (("walk_seed", "walk seed", {}),)),
+    (
+        "run",
+        "how it was run, and how often a row of it is kept",
+        (("walk_seed", "walk seed", {}), ("every", "a row every", {})),
+    ),
 )
 
 # The index table's columns in their order: (id, label, sort key or "", numeric, tip).  The id
@@ -1503,7 +1515,7 @@ class Pages:
         runs: recorded on the wrapper for the pager.  It starts with a check box per run, for
         putting the ticked runs in an experiment."""
         if not rows:
-            return "<p class='note'>No runs yet. Start one with <code>python -m cascade.run --name …</code>.</p>"
+            return "<p class='note'>No runs yet. Start one with <code>python -m cascade.fit --name …</code>.</p>"
         attrs = " data-total='{}' data-page='{}' data-size='{}'".format(*paging)
         head = "".join(
             f"<th data-col='{col}'"
@@ -1588,6 +1600,7 @@ class Pages:
         payload = json.dumps(
             {
                 "steps": steps,
+                "stepwise": "every" in params,
                 "levels": len(steps[0]["alive"]) if steps else 1,
                 "dim": data_dim(params),
                 "n": _number(params.get("n")),

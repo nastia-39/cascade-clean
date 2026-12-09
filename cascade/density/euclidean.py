@@ -8,16 +8,16 @@ a number those of the coordinates.  The spaces of a cascade are
     Logits        ``R^Q``
 
 and their products, a ``Level`` (the atoms of a level and their logits) and the ``Coordinates``
-(every level, a ``PerLevel`` of ``cascade.index``).  The atoms of a level are read with an
+(every level, a ``PerLevel`` of ``cascade.base.index``).  The atoms of a level are read with an
 ``AtomIdx``.  The sizes of a space are static fields of its elements.
 
 These name spaces, not what a value means at a point: the same coordinates are those of a
-point, of a tangent and of a covector, which are told apart by ``cascade.geometry``.
+point, of a tangent and of a covector, which are told apart by ``cascade.base.geometry``.
 
 The atoms are also the rule: ``φ(x; b) = b`` for a shift and ``φ(x; b, A) = b + A x`` for an
 affine map (``moves``), in ``x_{l+1} = x_l + s_l φ(x_l; θ)`` (CLAUDE.md §1).  Whatever
 else depends on the rule is asked of the atoms too: what the prior gives ``φ`` at a state
-(``spread``), and the two places where the sums of the metric (``cascade.metric``) differ,
+(``spread``), and the two places where the sums of the metric (``cascade.dynamics.metric``) differ,
 which coordinates an atom has (``gathered``) and what its level does to a move of the state
 (``backed``).
 """
@@ -32,11 +32,11 @@ import jax.numpy as jnp
 from jax import Array
 from jaxtyping import PRNGKeyArray
 
-from cascade import jx
-from cascade.geometry import Frozen
-from cascade.index import AtomIdx, PerLevel
-from cascade.jx import Scalar
-from cascade.riemannian import Derivatives, DiagonalForm
+from cascade.base import jx
+from cascade.base.geometry import Frozen
+from cascade.base.index import AtomIdx, PerLevel
+from cascade.base.jx import Scalar
+from cascade.base.riemannian import Derivatives, DiagonalForm
 
 __all__ = [
     "LEAST_LOGIT",

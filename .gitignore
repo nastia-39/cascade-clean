@@ -3,3 +3,4 @@ __pycache__/
 .ruff_cache/
 # outputs of runs: logs, checkpoints, fitted arrays
 runs/
+.venv/

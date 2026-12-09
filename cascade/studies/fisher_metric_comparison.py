@@ -1,7 +1,7 @@
-"""The move of a step (``cascade.walk.moved``: everything after the E-step) in three metrics,
+"""The move of a step (``cascade.dynamics.em_step.EMStep.moved``: everything after the E-step) in three metrics,
 
-    diagonal   ``cascade.metric.Diagonal``: ``Σ_n a_n²`` of every coordinate, as the runs use
-    blocks     ``cascade.metric.Blocks``: for every row of an atom the whole ``Σ_n a_n a_nᵀ``
+    diagonal   ``cascade.dynamics.metric.Diagonal``: ``Σ_n a_n²`` of every coordinate, as the runs use
+    blocks     ``cascade.dynamics.metric.Blocks``: for every row of an atom the whole ``Σ_n a_n a_nᵀ``
     exact      the whole matrix ``Σ_n a_n a_nᵀ`` over all the coordinates at once, by automatic
                differentiation and a dense solve: here only, as the reference
 
@@ -17,7 +17,7 @@ taken in each (``x ← R(x − c (dF)^#)``, the E-step found anew before each), 
 The point is the truth with its atoms moved (the default), or a snapshot of a recorded run
 (``--snapshot``, with ``--scene`` the ``scene.npz`` beside it and ``--t`` its temperature).
 
-    python -m cascade.scripts.fisher_metric_comparison --d 8 --ks 8 8 8 --n 1000 --t 1e-3
+    python -m cascade.studies.fisher_metric_comparison --d 8 --ks 8 8 8 --n 1000 --t 1e-3
     (from cascade-clean)
 """
 
@@ -48,7 +48,7 @@ ap.add_argument("--double", action="store_true", help="float64 (default: float32
 ap.add_argument("--seed", type=int, default=0)
 args = ap.parse_args()
 
-from cascade import jx  # noqa: E402
+from cascade.base import jx  # noqa: E402
 
 if args.double:
     jx.double_precision()
@@ -60,16 +60,16 @@ import numpy as np  # noqa: E402
 from jax import Array  # noqa: E402
 from jaxtyping import PRNGKeyArray  # noqa: E402
 
-from cascade.euclidean import Coordinates  # noqa: E402
-from cascade.expectation import Expected, expected  # noqa: E402
-from cascade.geometry import Cotangent, Frozen, Point, Tangent  # noqa: E402
-from cascade.metric import Blocks, Diagonal  # noqa: E402
-from cascade.model import Model  # noqa: E402
-from cascade.objective import Objective, PriorTerms  # noqa: E402
-from cascade.riemannian import differential  # noqa: E402
-from cascade.scripts.fisher_common import drawn_scene, recorded_scene  # noqa: E402
-from cascade.search import Beam  # noqa: E402
-from cascade.walk import Pace, begun, moved  # noqa: E402
+from cascade.base.geometry import Cotangent, Frozen, Point, Tangent  # noqa: E402
+from cascade.base.riemannian import differential  # noqa: E402
+from cascade.density.euclidean import Coordinates  # noqa: E402
+from cascade.density.expectation import Expected, expected  # noqa: E402
+from cascade.density.model import Model  # noqa: E402
+from cascade.density.objective import Objective, PriorTerms  # noqa: E402
+from cascade.density.search import Beam  # noqa: E402
+from cascade.dynamics.em_step import EMStep, Pace  # noqa: E402
+from cascade.dynamics.metric import Blocks, Diagonal  # noqa: E402
+from cascade.studies.fisher_common import drawn_scene, recorded_scene  # noqa: E402
 
 real = jnp.float64 if args.double else jnp.float32
 
@@ -153,7 +153,7 @@ def mover(
 
     @jx.compiled
     def move(x: Point[Coordinates], found: Expected) -> Point[Coordinates]:
-        return moved(begun(x), model, found, data, jx.key(0), objective, pace, fisher).point
+        return EMStep(objective, fisher, search, pace).moved(x, model, found, data, jx.key(0))[0]
 
     return move
 

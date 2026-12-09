@@ -1,4 +1,4 @@
-"""The Gamma law of a positive datum (``cascade.observation``): ``y ~ Gamma(a, e^x)``, of
+"""The Gamma law of a positive datum (``cascade.laws.observation``): ``y ~ Gamma(a, e^x)``, of
 the shape ``a = 1 / t`` and the scale ``e^x``, so that the mean is ``a e^x``.
 
 **The data at a temperature.**  A datum of the shape ``A`` is made into one of the shape
@@ -10,22 +10,25 @@ draw per datum, found by halving in its logarithm: it grows as the temperature f
 from __future__ import annotations
 
 import jax.numpy as jnp
-import numpy as np
-import numpy.typing as npt
 from jax import Array
 from jaxtyping import PRNGKeyArray
 
-from cascade import jx
-from cascade.observation import Observation
-from cascade.riemannian import Derivatives
+from cascade.base import jx
+from cascade.base.jx import Scalar
+from cascade.base.riemannian import Derivatives
+from cascade.laws.data import PositiveData
+from cascade.laws.observation import Observation
 
 __all__ = ["Gamma"]
 
 HALVINGS = 48  # of the logarithm of a share: more than a float32 number tells apart
 
 
-class Gamma(Observation):
+class Gamma(Observation[PositiveData]):
     """``y ~ Gamma(a, e^x)``: the density ``y^{a−1} e^{−y e^{−x}} e^{−a x} / Γ(a)``."""
+
+    def observed(self, values: Array) -> PositiveData:
+        return PositiveData(values)
 
     def log_density(self, datum: Array, endpoint: Array) -> Array:
         """``Σ_i [ (a − 1) log y − y e^{−x} − a x − log Γ(a) ]``, a datum of 0 taken as the
@@ -49,7 +52,7 @@ class Gamma(Observation):
         """A uniform draw for every coordinate."""
         return jx.uniform(key, data.shape, data.dtype)
 
-    def noised(self, data: Array, draw: Array, cold: float) -> Array:
+    def noised(self, data: Array, draw: Array, cold: float | Scalar) -> Array:
         """``data`` times the quantile at ``draw`` of a Beta of the shapes ``a`` and
         ``A − a``, ``A = 1 / cold`` (the top of this file)."""
         whole = 1.0 / cold
@@ -71,6 +74,6 @@ class Gamma(Observation):
         shape = self.amount + jx.zeros(endpoint.shape, endpoint.dtype)
         return jx.gamma(key, shape) * jnp.exp(endpoint)
 
-    def wide(self, data: npt.NDArray[np.float64]) -> float:
+    def wide(self, data: Array) -> Scalar:
         """How ``log y`` is spread: ``t`` times what a datum says of ``x``, which is ``a``."""
-        return self.spread(np.log(np.maximum(data, np.finfo(np.float32).tiny)))
+        return self.spread(jnp.log(jnp.maximum(data, jx.tiny(data.dtype))))

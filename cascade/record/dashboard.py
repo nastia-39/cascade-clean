@@ -1,7 +1,7 @@
 """The dashboard: a small local server over the store, its pages live.
 
-    python -m cascade.dashboard                 # runs/ of this repository, port 8700
-    python -m cascade.dashboard --port 9000
+    python -m cascade.record.dashboard                 # runs/ of this repository, port 8700
+    python -m cascade.record.dashboard --port 9000
 
 Standard library only.  The index refreshes its table every three seconds, a run's page
 extends its figures every two seconds while the run is going:

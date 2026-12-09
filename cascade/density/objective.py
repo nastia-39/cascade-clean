@@ -2,7 +2,7 @@
 
     F(x) = −Σ_n Σ_κ r_{n,κ} (log π_κ + log k_t(y_n − e_κ)) + (γ d / 2) Σ ‖θ‖² − α Σ log w(z),
 
-with the paths and the shares ``r`` of an E-step held (``cascade.expectation``).  Its
+with the paths and the shares ``r`` of an E-step held (``cascade.density.expectation``).  Its
 differential at the point the shares were found at is that of the likelihood on the paths
 found.  It is made with its ``PriorTerms``, ``γ`` and ``α``; the law the walk keeps is
 ``exp(−F / ε)``.
@@ -14,13 +14,13 @@ import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
 
-from cascade import jx
-from cascade.euclidean import Coordinates, Level, Logits
-from cascade.expectation import Expected
-from cascade.geometry import Frozen, Point
-from cascade.jx import Scalar
-from cascade.model import Model
-from cascade.riemannian import DiagonalForm
+from cascade.base import jx
+from cascade.base.geometry import Frozen, Point
+from cascade.base.jx import Scalar
+from cascade.base.riemannian import DiagonalForm
+from cascade.density.euclidean import Coordinates, Level, Logits
+from cascade.density.expectation import Expected
+from cascade.density.model import Model
 
 __all__ = ["Objective", "PriorTerms"]
 
@@ -36,7 +36,7 @@ class PriorTerms(Frozen):
     must be positive: it is in the metric of the logits."""
 
     def form(self, x: Point[Coordinates]) -> DiagonalForm[Coordinates]:
-        """What the priors give the metric at ``x`` (``cascade.metric``): ``γ d`` for every
+        """What the priors give the metric at ``x`` (``cascade.dynamics.metric``): ``γ d`` for every
         coordinate of an atom, which does not change with it, and ``α (1 + Q w)`` for the
         logit of a weight ``w``, whose partial in the logit is ``α Q w (1 − w)``."""
         firm = self.prior * x.value.dimension

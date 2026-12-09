@@ -13,8 +13,8 @@ conclusion; a run may be in several, with a label in each.
 A level is kept as ``weights_<l>`` ``(Q,)`` and ``atoms_<l>`` ``(Q, d)``, or under the affine
 rule ``(Q, d (1 + d))``: ``(b, vec A)`` row by row.
 
-Bookkeeping only: nothing here enters a walk.  ``run.py`` writes, ``dashboard.py`` reads; the
-database is opened for one piece of work at a time, so the two do not hold each other up.
+Bookkeeping only: nothing here enters a fit.  ``cascade.log`` writes, ``dashboard.py`` reads;
+the database is opened for one piece of work at a time, so the two do not hold each other up.
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ TABLES = """
 CREATE TABLE IF NOT EXISTS runs (
     id       TEXT PRIMARY KEY,         -- eight random hex digits
     name     TEXT NOT NULL,            -- why the fit was made
-    params   TEXT NOT NULL,            -- JSON: the settings of run.py
+    params   TEXT NOT NULL,            -- JSON: the settings of fit.py
     seed     INTEGER NOT NULL,
     status   TEXT NOT NULL,            -- running | done | failed
     created  REAL NOT NULL,
@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 CREATE TABLE IF NOT EXISTS steps (
     run_id   TEXT NOT NULL REFERENCES runs(id),
-    seq      INTEGER NOT NULL,         -- the temperature's place in the cooling, from 1
+    seq      INTEGER NOT NULL,         -- the step the row was kept at, from 1
     t        REAL NOT NULL,
     nll      REAL,                     -- −ℓ(t)/N on the data
     alive    TEXT NOT NULL,            -- JSON: the atoms of every level
@@ -166,7 +166,7 @@ class Store:
     @classmethod
     def default(cls) -> Store:
         """``runs/`` of the repository this file is in."""
-        return cls(Path(__file__).resolve().parents[1] / "runs")
+        return cls(Path(__file__).resolve().parents[2] / "runs")
 
     def folder(self, run_id: str) -> Path:
         """The folder of the arrays of a run."""

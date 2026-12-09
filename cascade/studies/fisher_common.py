@@ -32,16 +32,16 @@ import numpy as np
 from jax import Array
 from jaxtyping import PRNGKeyArray
 
-from cascade import jx
-from cascade.euclidean import AffineMaps, Coordinates, Level, Logits, Shifts
-from cascade.expectation import Expected
-from cascade.gaussian import Gaussian
-from cascade.geometry import Cotangent, Frozen, Point, Tangent
-from cascade.index import Paths
-from cascade.metric import BlockedMetric, Blocks, Diagonal
-from cascade.model import Model
-from cascade.objective import PriorTerms
-from cascade.riemannian import DiagonalMetric
+from cascade.base import jx
+from cascade.base.geometry import Cotangent, Frozen, Point, Tangent
+from cascade.base.index import Paths
+from cascade.base.riemannian import DiagonalMetric
+from cascade.density.euclidean import AffineMaps, Coordinates, Level, Logits, Shifts
+from cascade.density.expectation import Expected
+from cascade.density.model import Model
+from cascade.density.objective import PriorTerms
+from cascade.dynamics.metric import BlockedMetric, Blocks, Diagonal
+from cascade.laws.gaussian import Gaussian
 
 
 # ----------------------------------------------------------------------------- the points
@@ -75,7 +75,7 @@ def drawn_scene(
 def recorded_scene(
     snapshot: str, scene: str, t: float, sigma: float, seed: int, real: jx.DTypeLike
 ) -> tuple[Model, Point[Coordinates], Array]:
-    """The point of a snapshot of a recorded run (``cascade/run.py --noised``), and the data
+    """The point of a snapshot of a recorded run (``cascade/fit.py``), and the data
     its walk saw at ``t``: the same draw of the blur as the run's."""
     held, given = np.load(snapshot), np.load(scene)
     scales, data = given["scales"], jx.asarray(given["data"], real)
@@ -92,7 +92,7 @@ def recorded_scene(
 
     levels = tuple(level(index) for index in range(len(scales)))
     return (
-        Model(jx.asarray(scales, real), Gaussian(jx.asarray(t, real))),
+        Model(jx.asarray(scales, real), Gaussian(jx.asarray(t, real)), jx.asarray(t, real)),
         Point(Coordinates(levels)),
         data,
     )

@@ -1,7 +1,7 @@
 """What the settings of a run say at a glance: its scene and its method, as the dashboard and
 the store's sorting show them.
 
-The settings are those of ``run.py``, under the names of its flags, with ``defaults``: the
+The settings are those of ``fit.py``, under the names of its flags, with ``defaults``: the
 default of every flag when the run was made.
 """
 
@@ -31,13 +31,16 @@ METHOD_KEYS: dict[str, str] = {
     "steps": "steps",
     "settle": "settle",
     "rest": "rest",
+    "least": "least",
     "most": "most",
     "hot": "hot",
     "step": "step",
     "stop": "stop",
+    "patience": "patience",
     "noised": "noised",
     "sigma_unknown": "σ unknown",
     "walk_seed": "walk seed",
+    "every": "every",
 }
 """The settings of the fit, each with the short name its value is shown under."""
 UNSHOWN = {"defaults", "L", "scales", "eval_n", "temperature"}

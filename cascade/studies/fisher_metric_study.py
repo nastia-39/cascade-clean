@@ -4,8 +4,8 @@ At one point, with the E-step there held, ``F`` on the paths found is a function
 coordinates with the Hessian ``H`` (the shares its own: the likelihood, not the function of
 the M-step).  For each metric ``G``,
 
-    diagonal   ``cascade.metric.Diagonal``
-    blocks     ``cascade.metric.Blocks``
+    diagonal   ``cascade.dynamics.metric.Diagonal``
+    blocks     ``cascade.dynamics.metric.Blocks``
     whole      ``fisher_common.Whole``: the whole ``D + Σ_n a_n a_nᵀ``
     gauss      ``fisher_common.Gauss``: Gauss–Newton, ``D + Σ_n Σ_κ r_κ J_κᵀJ_κ / t`` (small scenes)
 
@@ -23,7 +23,7 @@ this reports
                       at fixed ``c`` and at the measured ``c = κ / ρ`` (one product by ``H``
                       a step), with the time of a step
 
-    python -m cascade.scripts.fisher_metric_study --d 8 --ks 8 8 8 --n 1000 --t 1e-3 --dense
+    python -m cascade.studies.fisher_metric_study --d 8 --ks 8 8 8 --n 1000 --t 1e-3 --dense
     (from cascade-clean)
 """
 
@@ -65,7 +65,7 @@ ap.add_argument("--measured", type=float, nargs="*", default=[1.0], help="κ: de
 ap.add_argument("--most", type=float, default=10.0, help="the measured c is at most this")
 args = ap.parse_args()
 
-from cascade import jx  # noqa: E402
+from cascade.base import jx  # noqa: E402
 
 if args.double:
     jx.double_precision()
@@ -75,14 +75,17 @@ from collections.abc import Callable  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 from jax import Array  # noqa: E402
+from jaxtyping import PRNGKeyArray  # noqa: E402
 from numpy.typing import NDArray  # noqa: E402
 
-from cascade.euclidean import Coordinates  # noqa: E402
-from cascade.expectation import Expected, expected  # noqa: E402
-from cascade.geometry import Cotangent, Point  # noqa: E402
-from cascade.metric import Blocks, Diagonal  # noqa: E402
-from cascade.objective import Objective, PriorTerms  # noqa: E402
-from cascade.scripts.fisher_common import (  # noqa: E402
+from cascade.base.geometry import Cotangent, Point  # noqa: E402
+from cascade.density.euclidean import Coordinates  # noqa: E402
+from cascade.density.expectation import Expected, expected  # noqa: E402
+from cascade.density.objective import Objective, PriorTerms  # noqa: E402
+from cascade.density.search import Beam  # noqa: E402
+from cascade.dynamics.em_step import EMStep, Pace  # noqa: E402
+from cascade.dynamics.metric import Blocks, Diagonal  # noqa: E402
+from cascade.studies.fisher_common import (  # noqa: E402
     Gauss,
     Studied,
     StudiedAt,
@@ -90,8 +93,6 @@ from cascade.scripts.fisher_common import (  # noqa: E402
     drawn_scene,
     recorded_scene,
 )
-from cascade.search import Beam  # noqa: E402
-from cascade.walk import Pace, Walk, begun, moved, traced  # noqa: E402
 
 real = jnp.float64 if args.double else jnp.float32
 if args.snapshot:
@@ -130,11 +131,18 @@ if args.settle:
     pace = Pace(caution=jx.asarray(0.1, real), noise=jx.asarray(1.0, real))
 
     @jx.compiled
-    def settled(x: Point[Coordinates]) -> tuple[Walk, Array]:
-        return traced(begun(x), model, data, jx.key(args.seed + 1), objective, pace, search, args.settle, Diagonal())  # fmt: skip
+    def settled(x: Point[Coordinates]) -> tuple[Point[Coordinates], Array]:
+        step = EMStep(objective, Diagonal(), search, pace)
 
-    walk, trace = settled(start)
-    start = walk.point
+        def stepped(
+            point: Point[Coordinates], key: PRNGKeyArray
+        ) -> tuple[Point[Coordinates], Array]:
+            after, info = step(point, model, data, key)
+            return after, info.potential
+
+        return jx.scan(stepped, x, jx.split_key(jx.key(args.seed + 1), args.settle))
+
+    start, trace = settled(start)
     flat_start = jx.ravel(start.value)[0]
     print(f"after {args.settle} steps with noise (diagonal, c = 0.1): F / N {float(trace[0]) / count:.4f} → {float(trace[-1]) / count:.4f}")  # fmt: skip
 
@@ -300,7 +308,9 @@ if args.descent:
         @jx.compiled
         def move(x: Point[Coordinates], found: Expected, caution: Array) -> Point[Coordinates]:
             pace = Pace(caution=caution, noise=jx.asarray(0.0, real))
-            return moved(begun(x), model, found, data, jx.key(0), objective, pace, fisher).point
+            return EMStep(objective, fisher, search, pace).moved(x, model, found, data, jx.key(0))[
+                0
+            ]
 
         return move
 

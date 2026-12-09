@@ -1,0 +1,13 @@
+#!/bin/sh
+# Refuses a commit that the checks refuse: the format, the lint, and pyright in strict mode
+# over every file of the package (pyproject.toml).  Set once in a clone:
+#
+#     git config core.hooksPath hooks
+#
+# The tests are not run here: they take two minutes.
+cd "$(git rev-parse --show-toplevel)" || exit 1
+tools=.venv/bin
+[ -x "$tools/pyright" ] || { echo "no environment: run 'uv sync' first" >&2; exit 1; }
+"$tools/ruff" format --check cascade || exit 1
+"$tools/ruff" check cascade || exit 1
+"$tools/pyright" || exit 1

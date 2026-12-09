@@ -20,11 +20,12 @@ from typing import Any
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")  # before JAX takes the GPU
 
+import equinox as eqx  # noqa: E402
 import jax  # noqa: E402
 import jax.flatten_util
 import jax.numpy as jnp
 from jax import Array
-from jaxtyping import Float, PRNGKeyArray
+from jaxtyping import Bool, Float, Int, PRNGKeyArray
 
 __all__ = [
     "eigenvalues",
@@ -34,6 +35,8 @@ __all__ = [
     "mapped",
     "ready",
     "DTypeLike",
+    "Count",
+    "Flag",
     "Scalar",
     "arange",
     "beta_below",
@@ -95,6 +98,10 @@ jax.config.update("jax_default_matmul_precision", "highest")
 
 type Scalar = Float[Array, ""]
 """A 0-d floating-point array: a log density, a scale, a variance."""
+type Count = Int[Array, ""]
+"""A 0-d array of a whole number: steps taken, an index."""
+type Flag = Bool[Array, ""]
+"""A 0-d array of a truth value."""
 
 type DTypeLike = Any
 """Anything ``jnp`` accepts as a dtype."""
@@ -159,6 +166,11 @@ def while_loop[C](proceed: Callable[[C], Array | bool], step: Callable[[C], C], 
     return jax.lax.while_loop(proceed, step, init)
 
 
+def cond[R](flag: Array | bool, yes: Callable[[], R], no: Callable[[], R]) -> R:
+    """``jax.lax.cond``: ``yes()`` where ``flag``, else ``no()``; only the one is computed."""
+    return jax.lax.cond(flag, yes, no)
+
+
 def scan[C, X, Y](f: Callable[[C, X], tuple[C, Y]], init: C, xs: X) -> tuple[C, Y]:
     """``jax.lax.scan``: ``f`` folded over the leading axis of ``xs``, carrying ``C``; the last
     carry and the outputs stacked."""
@@ -179,6 +191,11 @@ def tree_map[T](f: Callable[[Array], Array], tree: T) -> T:
 def tree_pair[T](f: Callable[[Array, Array], Array], a: T, b: T) -> T:
     """``f`` applied to every pair of leaves of two pytrees of one structure."""
     return jax.tree.map(f, a, b)
+
+
+def tree_where[T](flag: Array, a: T, b: T) -> T:
+    """``a`` where ``flag``, else ``b``: two pytrees of one structure, leaf by leaf."""
+    return jax.tree.map(lambda this, that: jnp.where(flag, this, that), a, b)
 
 
 def tree_zeros_like[T](tree: T) -> T:
@@ -203,8 +220,12 @@ def tree_vdot(a: object, b: object) -> Scalar:
 
 def compiled[F: Callable[..., object]](function: F) -> F:
     """``jax.jit``: ``function`` compiled, once for every structure and shape of its
-    arguments."""
-    return jax.jit(function)  # pyright: ignore[reportReturnType]
+    arguments.  A callable object that holds arrays (a module) is compiled with them as
+    constants of the compiled code."""
+    held: Any = function
+    if isinstance(function, eqx.Module):
+        return jax.jit(lambda *given: held(*given))  # pyright: ignore[reportReturnType]
+    return jax.jit(held)  # pyright: ignore[reportReturnType]
 
 
 def ravel[P](tree: P) -> tuple[Array, Callable[[Array], P]]:
