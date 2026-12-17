@@ -4,3 +4,7 @@ __pycache__/
 # outputs of runs: logs, checkpoints, fitted arrays
 runs/
 .venv/
+
+# the new dashboard: what the Elm compiler makes
+cascade/board/elm/elm-stuff/
+cascade/board/static/board.js
