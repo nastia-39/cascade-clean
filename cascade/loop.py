@@ -3,6 +3,7 @@
 One pass, at the temperature ``t`` of the annealing (``Loop.passed``):
 
     the model and the data at ``t``            ``cascade.at(t)``, ``Model.noised``
+                                               (``Loop.bare``: the data as they are)
     one step on them                           ``EMStep``
     the score of the point, where it is asked  ``Evaluation``, where ``Annealing.evaluates``
     the annealing moved on                     ``Annealing.next``
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import equinox as eqx
 from jaxtyping import PRNGKeyArray
 
 from cascade.base import jx
@@ -47,11 +49,14 @@ class Loop[D: ObservedData = Any](Frozen):
     """Of the draw the data of every temperature are made from."""
     every: int
     """A pass in this many is due to be kept; and every pass that was scored."""
+    bare: bool = eqx.field(static=True, default=False)
+    """Whether the data are not noised: a pass then sees them as they are at every
+    temperature, and the kernel alone is at ``t``."""
 
     def passed(self, annealing: Annealing, theta: Point[Coordinates]) -> Passed:
         """One pass from ``theta`` (the top of this file)."""
         model = self.cascade.at(annealing.t)
-        data_noised = model.noised(self.data, self.noise)
+        data_noised = self.data.values if self.bare else model.noised(self.data, self.noise)
         after, em_info = self.em_step(theta, model, data_noised, annealing.key)
         eval_info = jx.cond(
             annealing.evaluates(em_info),

@@ -61,15 +61,22 @@ class Settings:
         0.0, "with any other law: a, the amount of a datum; its temperature is 1/a"
     )
     # the fit
+    levels: int = said(0, "the levels of the fit (0: as many as the truth has)")
     atoms: int = said(8, "Q: the atoms of every level of the fit")
     paths: int = said(16, "S: the paths listed per datum")
     width: int = said(0, "W: the prefixes kept per datum at every level (0: twice --paths)")
     all_paths: bool = said(False, "keep every path of the cascade for each datum, Q^L of them")
     blocks: bool = said(False, "the metric keeps the whole block of every row of an atom")
+    held: bool = said(
+        False,
+        "the metric is that of the data an atom holds, s² n_k / t for the only level of a "
+        "Gaussian fit, in place of the sum of the squares of the partials (cascade.dynamics.held)",
+    )
     prior: float = said(1.0, "γ: the weight of the Gaussian prior of the atoms in the potential")
     dirichlet: float = said(1.0, "α: the prior of the weights, −α Σ log w")
     caution: float = said(0.1, "c: the time of a step")
     noise: float = said(1.0, "ε: the law the steps keep is exp(−F/ε); at 1 the posterior")
+    bare: bool = said(False, "the data are not noised: the fit sees them as they are at every t")
     # the cooling
     hot: float = said(
         1.0, "the starting t, in the largest eigenvalue of the covariance of the data"
@@ -113,6 +120,10 @@ class Settings:
         """Itself, where its settings go together; ``SystemExit`` says which do not."""
         if not self.name:
             raise SystemExit("--name says why the fit is made")
+        if self.held and self.blocks:
+            raise SystemExit("--held and --blocks are two metrics: one of them")
+        if self.levels < 0:
+            raise SystemExit("--levels is the levels of the fit, or 0 for those of the truth")
         if (self.sigma if self.gaussian else self.amount) <= 0.0:
             raise SystemExit("the Gaussian law goes with --sigma, any other with --amount")
         if not self.equal_weights and (self.affine or not self.gaussian):
@@ -126,8 +137,13 @@ class Settings:
 
     @property
     def depth(self) -> int:
-        """``L``: the levels of the truth, and of the fit."""
+        """``L``: the levels of the truth."""
         return len(self.ks)
+
+    @property
+    def fitted(self) -> int:
+        """The levels of the fit: ``--levels``, or those of the truth."""
+        return self.levels or self.depth
 
     @property
     def cold(self) -> float:

@@ -17,6 +17,7 @@ import dataclasses
 import json
 import time
 from dataclasses import dataclass
+from itertools import zip_longest
 from types import TracebackType
 from typing import Any, Self
 
@@ -102,6 +103,8 @@ class StepRow:
     """``−log p_t`` a held-out datum at the point after the step; ``None``: not scored."""
     reference: float | None
     """The same for the reference of the evaluation; ``None``: not scored, or there is none."""
+    resolved: float | None
+    """``D_t`` of the point after the step; ``None``: not scored, or it was not asked."""
     fit: Kept
     """The point after the step."""
 
@@ -136,6 +139,11 @@ class StepInfo(Frozen):
                 if bool(jnp.isfinite(self.evaluated.reference))
                 else None
             ),
+            resolved=(
+                float(self.evaluated.resolved)
+                if bool(jnp.isfinite(self.evaluated.resolved))
+                else None
+            ),
             fit=Kept.of(self.point),
         )
 
@@ -157,7 +165,7 @@ class Log:
         params = {
             **shown,
             "ks": list(settings.ks),
-            "noised": True,
+            "noised": not settings.bare,
             "L": settings.depth,
             "scales": [float(scale) for scale in scene.cascade.scales],
             "eval_n": int(scene.eval_data.values.shape[0]),
@@ -201,7 +209,15 @@ class Log:
         row = info.to_numpy()
         alive = [int(weights.shape[0]) for weights in row.fit.weights]
         self.store.step(
-            self.run_id, row.step, row.t, row.nll, alive, row.score, row.reference, row.fit.arrays
+            self.run_id,
+            row.step,
+            row.t,
+            row.nll,
+            alive,
+            row.score,
+            row.reference,
+            row.fit.arrays,
+            row.resolved,
         )
 
     def finished(
@@ -225,9 +241,9 @@ class Log:
                 moved = transport(fit.levels, truth.levels, scales, data.shape[1], data)
             except RuntimeError as err:  # a score that cannot be had must not lose the fit
                 print(f"transport distance not scored: {err!r}", flush=True)
-        sizes = [
-            (int(own.shape[0]), int(true.shape[0]))
-            for own, true in zip(fit.weights, truth.weights, strict=True)
+        sizes = [  # a level one of the two has not is one atom there, which moves nothing
+            (1 if own is None else int(own.shape[0]), 1 if true is None else int(true.shape[0]))
+            for own, true in zip_longest(fit.weights, truth.weights)
         ]
         self.store.finish(
             self.run_id, seconds, sizes, float(divergence), float(error), moved, fit.arrays

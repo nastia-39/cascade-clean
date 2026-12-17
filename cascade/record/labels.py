@@ -26,6 +26,8 @@ METHOD_KEYS: dict[str, str] = {
     "caution": "c",
     "noise": "ε",
     "blocks": "blocks",
+    "held": "metric of the data held",
+    "bare": "data not noised",
     "stiff": "κ",
     "time": "τ",
     "steps": "steps",

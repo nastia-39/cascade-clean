@@ -41,9 +41,11 @@ from cascade.density.evaluation import EvalInfo, Evaluation  # noqa: E402
 from cascade.density.expectation import Expected, expected  # noqa: E402
 from cascade.density.model import Model  # noqa: E402
 from cascade.density.objective import Objective, PriorTerms  # noqa: E402
+from cascade.density.resolved import Resolved  # noqa: E402
 from cascade.density.search import Beam, Whole  # noqa: E402
 from cascade.dynamics.annealing import Annealing, Cooling, Rest, Sway  # noqa: E402
 from cascade.dynamics.em_step import EMStep, EMStepInfo, Pace, retracted  # noqa: E402
+from cascade.dynamics.held import Held  # noqa: E402
 from cascade.dynamics.metric import (  # noqa: E402
     Blocks,
     Diagonal,
@@ -738,7 +740,7 @@ def did(
 
 def scored_at(score: float) -> EvalInfo:
     """A score with no reference beside it."""
-    return EvalInfo(jx.asarray(score), jx.asarray(np.inf))
+    return EvalInfo(jx.asarray(score), jx.asarray(np.inf), jx.asarray(np.inf))
 
 
 def cooling_of(
@@ -1039,3 +1041,42 @@ def test_a_block_far_larger_than_its_floor_is_inverted_in_single_precision():
             span.T @ single_resolved @ span, exact, rtol=0, atol=0.1 * np.abs(exact).max()
         )
         np.testing.assert_allclose(exact, np.linalg.inv(span.T @ form @ span), rtol=1e-6)
+
+
+def test_a_step_in_the_metric_of_the_data_held_goes_to_the_mean_of_the_data():
+    """Atoms of one level that start together, with no prior and no noise: a step of time
+    ``c`` takes every one of them the part ``c`` of the way to the mean of the data, however
+    many share them, and leaves the weights as they are."""
+    data = jx.normal(jx.key(3), (40, DIMENSION), jnp.float64) + 2.0
+    model = Model.geometric(1, Gaussian(0.3), dtype=jnp.float64)
+    x = Point(Coordinates.centred(1, 7, DIMENSION, jnp.float64))
+    terms, pace = PriorTerms(prior=0.0, dirichlet=0.0), Pace(caution=0.25, noise=0.0)
+    new, _ = EMStep(Objective(terms), Held(), Whole(), pace)(x, model, data, jx.key(0))
+    scale = float(model.scales.first)
+    np.testing.assert_allclose(
+        scale * np.asarray(leaves(new.value.levels.first.atoms)),
+        np.tile(0.25 * np.asarray(data).mean(0), 7),
+        rtol=1e-9,
+    )
+    np.testing.assert_allclose(logits(new.value)[0], logits(x.value)[0], atol=1e-12)
+
+
+def test_the_data_as_atoms_are_at_no_distance_from_the_data_at_any_resolution():
+    """``D_t`` (``cascade.density.resolved``): nothing for the point whose endpoints are the
+    fitted data with equal weights, which is what the data are told by; above nothing for
+    every atom at the origin; and that of the first no lower for a narrower kernel."""
+    fitted = jx.normal(jx.key(3), (30, DIMENSION), jnp.float64) + 2.0
+    held = jx.normal(jx.key(4), (20, DIMENSION), jnp.float64) + 2.0
+    model = Model.geometric(1, Gaussian(VARIANCE), dtype=jnp.float64)
+    resolved = Resolved.of(Whole(), fitted, held, jx.key(5))
+    even = Logits(jx.zeros((30,), jnp.float64) - jnp.log(30.0))
+    same = Point(Coordinates((Level(Shifts(fitted / model.scales.first), even),)))
+    centred = Point(Coordinates.centred(1, 4, DIMENSION, jnp.float64))
+    for t in (2.0, 0.5, VARIANCE):
+        np.testing.assert_allclose(resolved(same, model.at(t), held), 0.0, atol=1e-10)
+        assert float(resolved(centred, model.at(t), held)) > 0.5
+    scored = Evaluation(Whole(), None, resolved)(centred, model.at(0.5), RealData(held))
+    np.testing.assert_allclose(scored.resolved, resolved(centred, model.at(0.5), held))
+    assert not bool(
+        jnp.isfinite(Evaluation(Whole(), None)(centred, model, RealData(held)).resolved)
+    )

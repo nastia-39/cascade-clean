@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS steps (
     alive    TEXT NOT NULL,            -- JSON: the atoms of every level
     eval_nll REAL,                     -- −ℓ/N on the held-out data
     eval_target_nll REAL,              -- the same for the truth
+    d_t      REAL,                     -- D_t: KL of the data from the fit, both blurred to t
     PRIMARY KEY (run_id, seq)
 );
 CREATE TABLE IF NOT EXISTS results (
@@ -148,6 +149,9 @@ class Store:
         root.mkdir(parents=True, exist_ok=True)
         with self._open() as db:
             db.executescript(TABLES)
+            kept = {row["name"] for row in db.execute("PRAGMA table_info(steps)")}
+            if "d_t" not in kept:  # a store made before D_t was kept
+                db.execute("ALTER TABLE steps ADD COLUMN d_t REAL")
 
     @contextmanager
     def _open(self) -> Generator[sqlite3.Connection]:
@@ -219,14 +223,28 @@ class Store:
         held: float | None,
         held_truth: float | None,
         atoms: Arrays,
+        resolved: float | None = None,
     ) -> None:
         """The ``seq``-th temperature of a fit: ``−ℓ(t)/N`` on the data, the atoms of every
-        level, ``−ℓ/N`` on the held-out data for the fit and for the truth, and the fit
-        there."""
+        level, ``−ℓ/N`` on the held-out data for the fit and for the truth, the fit there,
+        and ``D_t`` of it (``resolved``) where it was told."""
         self._save(run_id, f"{seq:06d}", atoms)
-        row = (run_id, seq, t, _finite(nll), json.dumps(alive), _finite(held), _finite(held_truth))
+        row = (
+            run_id,
+            seq,
+            t,
+            _finite(nll),
+            json.dumps(alive),
+            _finite(held),
+            _finite(held_truth),
+            _finite(resolved),
+        )
         with self._open() as db:
-            db.execute("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?, ?, ?)", row)
+            db.execute(
+                "INSERT OR REPLACE INTO steps (run_id, seq, t, nll, alive, eval_nll,"
+                " eval_target_nll, d_t) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                row,
+            )
 
     def finish(
         self,
@@ -381,6 +399,24 @@ class Store:
             "last_eval": last["eval_nll"],
             "scores": count,
         }
+
+    def ends(self) -> dict[str, dict[str, Any]]:
+        """Where every run stands, by its id: the last row kept of it (``steps``, ``t``,
+        ``nll``), its last held-out score with that of the truth (``eval_nll``,
+        ``eval_target_nll``, and ``d_t``), and what it came to where it has ended (``kl``,
+        ``kl_se``,
+        ``w2``, ``w2_floor``).  ``None`` for what a run has not."""
+        last = "(SELECT MAX(seq) FROM steps WHERE run_id = e.id"
+        with self._open() as db:
+            rows = db.execute(
+                "SELECT e.id, kept.seq AS steps, kept.t, kept.nll, scored.eval_nll,"
+                " scored.eval_target_nll, scored.d_t, r.kl, r.kl_se, r.w2, r.w2_floor FROM runs e"
+                f" LEFT JOIN steps kept ON kept.run_id = e.id AND kept.seq = {last})"  # noqa: S608
+                f" LEFT JOIN steps scored ON scored.run_id = e.id AND scored.seq = {last}"
+                " AND eval_nll IS NOT NULL)"
+                " LEFT JOIN results r ON r.run_id = e.id AND r.level = -1"
+            ).fetchall()
+        return {row["id"]: {key: row[key] for key in row.keys() if key != "id"} for row in rows}
 
     def coldest(self, run_id: str) -> float | None:
         """The lowest temperature a run reached, ``None`` for a run with no rows."""

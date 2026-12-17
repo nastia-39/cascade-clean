@@ -14,10 +14,13 @@ from cascade.base import jx
 from cascade.base.geometry import Point
 from cascade.density.euclidean import Coordinates
 from cascade.density.evaluation import Evaluation
+from cascade.density.model import Model
 from cascade.density.objective import Objective, PriorTerms
+from cascade.density.resolved import Resolved
 from cascade.density.search import Beam, Whole
 from cascade.dynamics.annealing import Annealing, Cooling, Rest
 from cascade.dynamics.em_step import EMStep, Pace
+from cascade.dynamics.held import Held
 from cascade.dynamics.metric import Blocks, Diagonal
 from cascade.log import Log
 from cascade.loop import Loop
@@ -28,6 +31,8 @@ from cascade.settings import Settings
 settings = Settings.parsed()
 scene, keys = Scene.drawn(settings), settings.keys
 cascade, data, eval_data = scene.cascade, scene.data, scene.eval_data
+fitted = Model.geometric(settings.fitted, cascade.law, dtype=jnp.float32)
+"""The model of the fit: that of the truth, with the levels of the fit."""
 
 
 def real(value: float) -> jx.Scalar:
@@ -36,13 +41,19 @@ def real(value: float) -> jx.Scalar:
 
 em_step = EMStep(
     Objective(PriorTerms(prior=real(settings.prior), dirichlet=real(settings.dirichlet))),
-    Blocks() if settings.blocks else Diagonal(),
+    Blocks() if settings.blocks else Held() if settings.held else Diagonal(),
     Whole() if settings.all_paths else Beam(settings.paths, settings.width or 2 * settings.paths),
     Pace(caution=real(settings.caution), noise=real(settings.noise)),
 )
-evaluate = Evaluation(Beam(settings.paths, 4 * settings.paths), (scene.truth, cascade))
+scored = Beam(settings.paths, 4 * settings.paths)
+resolved = (
+    Resolved.of(scored, data.values, eval_data.values, jx.fold_key(keys.noise, 1))
+    if settings.gaussian
+    else None
+)
+evaluate = Evaluation(scored, (scene.truth, cascade), resolved)
 theta = Point(
-    Coordinates.centred(settings.depth, settings.atoms, settings.d, jnp.float32, settings.affine)
+    Coordinates.centred(settings.fitted, settings.atoms, settings.d, jnp.float32, settings.affine)
 )
 annealing = Annealing.begun(
     theta,
@@ -52,10 +63,10 @@ annealing = Annealing.begun(
     settings.patience,
 )
 
-loop = Loop(cascade, data, eval_data, em_step, evaluate, keys.noise, settings.every)
+loop = Loop(fitted, data, eval_data, em_step, evaluate, keys.noise, settings.every, settings.bare)
 
 with Log.opened(Store.default(), settings, scene) as log:
     while annealing.unfinished:
         annealing, theta, info = loop.until_due(annealing, theta)
         log.record(info)
-    log.finished(theta, cascade.at(annealing.t), scene, evaluate, annealing)
+    log.finished(theta, fitted.at(annealing.t), scene, evaluate, annealing)

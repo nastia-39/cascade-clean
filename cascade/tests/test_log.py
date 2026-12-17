@@ -16,6 +16,7 @@ import pytest  # noqa: E402
 from cascade.base.geometry import Point  # noqa: E402
 from cascade.density.euclidean import Coordinates, Shifts  # noqa: E402
 from cascade.density.evaluation import EvalInfo, Evaluation  # noqa: E402
+from cascade.density.model import Model  # noqa: E402
 from cascade.density.objective import Objective  # noqa: E402
 from cascade.density.search import Whole  # noqa: E402
 from cascade.dynamics.annealing import Annealing, Cooling, Rest  # noqa: E402
@@ -25,6 +26,8 @@ from cascade.laws.data import RealData  # noqa: E402
 from cascade.log import Log, StepInfo  # noqa: E402
 from cascade.loop import Loop  # noqa: E402
 from cascade.record.store import Store  # noqa: E402
+from cascade.scene import Scene  # noqa: E402
+from cascade.settings import Settings  # noqa: E402
 from cascade.tests.test_walk import DIMENSION, leaves, scene  # noqa: E402
 
 
@@ -139,3 +142,30 @@ def test_a_pass_sees_the_data_at_the_temperature_of_the_annealing() -> None:
     np.testing.assert_allclose(leaves(after_one), leaves(alone), rtol=1e-12)
     np.testing.assert_allclose(info.em.potential, em.potential, rtol=1e-12)
     assert not bool(info.evaluated.made)
+
+
+def test_a_fit_of_fewer_levels_than_the_truth_is_finished(tmp_path: Path) -> None:
+    settings = Settings(name="a flat fit", ks=(3, 3), d=4, n=50, sigma=0.05, levels=1, atoms=5)
+    drawn, store = Scene.drawn(settings), Store(tmp_path)
+    flat = Model.geometric(settings.fitted, drawn.cascade.law, dtype=jnp.float32)
+    x = Point(Coordinates.centred(settings.fitted, settings.atoms, settings.d, jnp.float32))
+    evaluate = Evaluation(Whole(), (drawn.truth, drawn.cascade))
+    annealing = Annealing.begun(x, jx.key(0), Cooling(1.0, 0.05), Rest(), 0)
+    with Log.opened(store, settings, drawn) as log:
+        log.finished(x, flat, drawn, evaluate, annealing)
+    assert settings.fitted == 1 and dataclasses.replace(settings, levels=0).fitted == 2
+    kept = np.load(store.folder(log.run_id) / "final.npz")
+    assert sorted(kept.files) == ["atoms_0", "weights_0"]
+    (run,) = store.runs()
+    assert run["status"] == "done"
+
+
+def test_a_bare_pass_sees_the_data_as_they_are() -> None:
+    loop, annealing, theta = loop_of(every=3, least=5)
+    bare = dataclasses.replace(loop, bare=True)
+    _, after_one, info = bare.passed(annealing, theta)
+    model = loop.cascade.at(annealing.t)
+    alone, em = loop.em_step(theta, model, loop.data.values, annealing.key)
+    np.testing.assert_allclose(leaves(after_one), leaves(alone), rtol=1e-12)
+    np.testing.assert_allclose(info.em.potential, em.potential, rtol=1e-12)
+    assert not np.allclose(leaves(after_one), leaves(loop.passed(annealing, theta)[1]))

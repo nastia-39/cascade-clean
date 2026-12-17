@@ -92,7 +92,7 @@ def score(
     if max(counts, true_paths) * true_paths > MAX_PAIRS or true_paths < 2:
         return None
     xt, pt = endpoints(truth_levels, scales, d)
-    xf, pf = endpoints(fit_levels, scales, d)
+    xf, pf = endpoints(fit_levels, scales[: len(fit_levels)], d)  # it may have fewer levels
     ks = [int((np.asarray(w) > 0).sum()) for w, _ in truth_levels]
     pc = counted(xt, ks, np.asarray(y, float))
     keep = pc > 0
