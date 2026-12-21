@@ -68,6 +68,11 @@ table.grid a.name { font-weight: 600; color: var(--text); display: inline-block;
 .status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .status-done { color: var(--good); background: var(--good-soft); }
 .status-failed { color: var(--bad); background: var(--bad-soft); }
+.status-stopped { color: var(--muted); background: var(--surface-2); }
+.status-scheduled { color: var(--accent); background: var(--surface-2); }
+.pick { display: flex; gap: 10px; align-items: center; margin: 10px 0 0; font-size: 13px; font-family: var(--mono); }
+.pick button, td button { font: 600 12px/1 inherit; color: var(--text); background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: 7px; padding: 6px 11px; cursor: pointer; }
+.pick button:hover, td button:hover { border-color: var(--accent); color: var(--accent); }
 .status-running { color: var(--warn); background: var(--warn-soft); }
 .status-running::before { animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .25; } }
@@ -80,7 +85,7 @@ td .params { min-width: 22em; max-width: 34em; }
 .pgroups .params { max-width: none; }
 .pg-name { font: 600 11px/1.7 var(--mono); color: var(--muted); text-align: right; }
 
-.chart { margin: 0; }
+.chart { margin: 0; display: block; height: 300px; }
 .plot { position: relative; max-width: 900px; }
 .plot > svg { width: 100%; height: auto; display: block; }
 .over { position: absolute; cursor: crosshair; }
@@ -90,6 +95,11 @@ td .params { min-width: 22em; max-width: 34em; }
 .series.nll { stroke: var(--nll); } .series.eval { stroke: var(--eval); } .series.temp { stroke: var(--temp); }
 .series.truth { stroke: var(--faint); stroke-dasharray: 5 4; }
 .series.resolved { stroke: var(--accent); }
+.series.link0 { stroke: var(--accent); } .series.link1 { stroke: var(--eval); } .series.link2 { stroke: var(--good); } .series.link3 { stroke: var(--warn); } .series.link4 { stroke: var(--bad); }
+.swatch.link0 { background: var(--accent); } .swatch.link1 { background: var(--eval); } .swatch.link2 { background: var(--good); } .swatch.link3 { background: var(--warn); } .swatch.link4 { background: var(--bad); }
+.pages { display: flex; gap: 6px; margin-bottom: 14px; }
+.pages a { padding: 5px 12px; border-radius: 7px; color: var(--muted); text-decoration: none; font-weight: 600; }
+.pages a.here { background: var(--accent-soft); color: var(--accent); }
 .lowest { stroke: var(--surface); stroke-width: 2; }
 .lowest.resolved { fill: var(--accent); }
 .mark { fill: var(--text); font: 600 11px var(--mono); }
@@ -121,6 +131,66 @@ table.grid.steps tr.chosen td { background: var(--accent-soft); color: var(--acc
 </style>
 </head>
 <body>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<script>
+// A plot drawn by Plotly from what the Elm app says of it (Chart.elm): its `spec`.  It tells
+// the app of the part of the axis chosen on it by the event `ranged` (null: all of it).
+const COLOURS = {nll: "--nll", eval: "--eval", temp: "--temp", truth: "--faint", resolved: "--accent",
+                 link0: "--accent", link1: "--eval", link2: "--good", link3: "--warn", link4: "--bad"};
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const colour = cls => css(COLOURS[cls] || "--accent");
+customElements.define("plotly-chart", class extends HTMLElement {
+  set spec(value) {
+    const said = JSON.stringify(value);
+    if (said === this.said) return;
+    this.said = said; this.held = value; this.draw();
+  }
+  connectedCallback() { this.draw(); }
+  draw() {
+    const spec = this.held;
+    if (!spec || !this.isConnected || !window.Plotly) return;
+    const grid = css("--border"), muted = css("--muted");
+    const axis = {gridcolor: grid, zerolinecolor: grid, linecolor: css("--border-strong"), tickfont: {size: 11, color: muted}, automargin: true};
+    const traces = spec.series.map(s => ({
+      x: s.x, y: s.y, name: s.name, type: "scatter", mode: s.x.length <= 150 ? "lines+markers" : "lines",
+      line: {width: 1.6, color: colour(s.class), dash: s.class === "truth" ? "dash" : "solid"}, marker: {size: spec.pickable ? 7 : 4},
+      hovertemplate: "%{y:.5g}<extra>" + s.name + "</extra>"}));
+    const xrange = spec.range ? {range: spec.xlog ? spec.range.map(Math.log10) : spec.range} : {autorange: spec.xreversed ? "reversed" : true};
+    const layout = {
+      paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
+      font: {family: getComputedStyle(document.body).fontFamily, size: 12, color: css("--text")},
+      margin: {l: 56, r: 12, t: 6, b: 36}, uirevision: JSON.stringify(spec.range),
+      xaxis: {...axis, ...xrange, type: spec.xlog ? "log" : "linear", title: {text: spec.xtitle, font: {size: 11, color: muted}}},
+      yaxis: {...axis, type: spec.ylog ? "log" : "linear"},
+      showlegend: spec.series.length > 1,
+      legend: {orientation: "h", x: 1, xanchor: "right", y: 1.02, yanchor: "bottom", font: {size: 11, color: muted}, bgcolor: "rgba(0,0,0,0)"},
+      hovermode: spec.pickable ? "closest" : "x unified",
+      hoverlabel: {bgcolor: css("--surface"), bordercolor: css("--border-strong"), font: {color: css("--text"), size: 12}},
+      shapes: spec.cursor == null ? [] : [{type: "line", x0: spec.cursor, x1: spec.cursor, y0: 0, y1: 1, yref: "paper",
+                                           line: {color: css("--accent"), width: 1.2, dash: "dot"}}],
+      annotations: spec.marks.map(m => ({x: spec.xlog ? Math.log10(m.x) : m.x, y: spec.ylog ? Math.log10(m.y) : m.y,
+        text: "min " + m.y.toPrecision(3) + " at " + (spec.xlog ? m.x.toPrecision(3) : m.x.toLocaleString()),
+        showarrow: true, arrowhead: 0, arrowcolor: colour(m.class), ax: 0, ay: -28, font: {size: 11, color: css("--text")},
+        bgcolor: css("--surface"), bordercolor: colour(m.class), borderpad: 3})),
+    };
+    Plotly.react(this, traces, layout, {responsive: true, displaylogo: false, displayModeBar: "hover"});
+    if (this.bound) return;
+    this.bound = true;
+    this.on("plotly_click", e => {
+      const point = e.points && e.points[0];
+      if (this.held.pickable && point) this.dispatchEvent(new CustomEvent("picked", {detail: {series: point.curveNumber, point: point.pointNumber}}));
+    });
+    this.on("plotly_relayout", e => {
+      const log = this.held.xlog, real = v => log ? Math.pow(10, v) : v;
+      if (e["xaxis.autorange"]) this.dispatchEvent(new CustomEvent("ranged", {detail: null}));
+      else if (e["xaxis.range[0]"] != null) {
+        const ends = [real(e["xaxis.range[0]"]), real(e["xaxis.range[1]"])];
+        this.dispatchEvent(new CustomEvent("ranged", {detail: [Math.min(...ends), Math.max(...ends)]}));
+      }
+    });
+  }
+});
+</script>
 <script src="/board.js"></script>
 <script>Elm.Main.init();</script>
 </body>

@@ -279,6 +279,7 @@ class Frames:
             group = str(held["group"])
         d = data.shape[-1]
         truth: dict[str, Any] = {"data": data, "scales": scales, "group": group, "d": d}
+        truth["fitted"] = self.store.fitted_scales(run_id) or scales
         truth["basis"] = Plane.principal(data if len(data) >= 2 else np.zeros((1, d)))
         if group == "affine":
             start = np.zeros(d)  # CLAUDE.md §1: x_0 is the origin
@@ -374,6 +375,11 @@ class Frames:
         """The levels of a fit as a frame carries them, with their tree under the affine
         rule."""
         scales, basis, planes = truth["scales"], truth["basis"], truth["planes"]
+        own = truth["fitted"]
+        levels = [  # in the units of the scene: what a level adds is its scale times its atoms
+            (w, atoms * (own[i] / scales[i]) if i < min(len(own), len(scales)) else atoms)
+            for i, (w, atoms) in enumerate(levels)
+        ]
         if truth["group"] == "affine":
             nodes = max(1, min(TREE_NODES, len(truth["data"])))
             tree = Tree.of(levels, scales, np.zeros(truth["d"]), nodes)

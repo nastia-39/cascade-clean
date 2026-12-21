@@ -1,17 +1,25 @@
 module Api exposing
-    ( Data
+    ( Chain
+    , Data
     , Detail
     , Dot
     , Frame
     , Level
+    , Apart
+    , Link
     , Metrics
     , Motion
+    , Pass
     , Run
+    , Scheduled
     , Status(..)
     , Step
+    , getChains
     , getMotion
     , getRun
     , getRuns
+    , schedule
+    , unschedule
     )
 
 {-| What the server tells of the runs (`cascade/board/server.py`), and how it is asked.
@@ -19,6 +27,7 @@ module Api exposing
 
 import Http
 import Json.Decode as D exposing (Decoder)
+import Json.Encode as J
 
 
 
@@ -81,6 +90,17 @@ type alias Detail =
     { run : Run
     , steps : List Step
     , levels : List Level
+    , link : Maybe { chain : String, position : Int } -- the chain it is a fit of
+    , trace : List Pass -- every step, thinned by the server; none for a run kept before
+    }
+
+
+{-| A step of a run, of those between the rows kept.
+-}
+type alias Pass =
+    { seq : Int
+    , t : Float
+    , nll : Maybe Float
     }
 
 
@@ -92,6 +112,7 @@ type alias Step =
     , truth : Maybe Float
     , dT : Maybe Float
     , alive : List Int
+    , distinct : List Int -- the atoms of every level that are apart; none where no fit was kept
     }
 
 
@@ -134,7 +155,87 @@ type alias Dot =
 
 
 
+-- CHAINS
+
+
+{-| A chain of fits, each of a level more than the one before and begun from a point of it.
+-}
+type alias Chain =
+    { id : String
+    , name : String
+    , status : String
+    , error : Maybe String
+    , created : Float
+    , links : List Link
+    , scheduled : List Scheduled
+    }
+
+
+{-| A fit of a level more that is to be begun from a point a fit of the chain kept.
+-}
+type alias Scheduled =
+    { id : String
+    , fromRun : String
+    , fromSeq : Int
+    , position : Int
+    , t : Float
+    }
+
+
+{-| The atoms of the last level of a fit that are apart, at a step it was kept at.
+-}
+type alias Apart =
+    { t : Float
+    , atoms : Int
+    , seq : Int
+    }
+
+
+{-| A fit of a chain.
+-}
+type alias Link =
+    { position : Int
+    , run : Run
+    , tStart : Float -- the temperature it was begun at
+    , fromRun : Maybe String -- the fit it was begun from a point of
+    , fromSeq : Maybe Int -- the step of that fit the point was kept at
+    , before : List Int -- the atoms of every level of that point
+    , after : List Int -- the same once those that are one were made one
+    , alive : List Int -- the atoms of every level at its last step kept
+    , curve : List ( Float, Float ) -- D_t against t where it was scored
+    , distinct : List Apart
+    }
+
+
+
 -- ASKING
+
+
+getChains : (Result Http.Error (List Chain) -> msg) -> Cmd msg
+getChains toMsg =
+    Http.get { url = "/api/chains", expect = Http.expectJson toMsg (D.list chain) }
+
+
+{-| A fit of a level more scheduled from the point the fit `run` kept at its step `seq`.
+-}
+schedule : String -> Int -> (Result Http.Error () -> msg) -> Cmd msg
+schedule from seq toMsg =
+    Http.post
+        { url = "/api/schedule"
+        , body = Http.jsonBody (J.object [ ( "run", J.string from ), ( "seq", J.int seq ) ])
+        , expect = Http.expectWhatever toMsg
+        }
+
+
+{-| A fit scheduled is so no more.
+-}
+unschedule : String -> (Result Http.Error () -> msg) -> Cmd msg
+unschedule id toMsg =
+    Http.post
+        { url = "/api/unschedule"
+        , body = Http.jsonBody (J.object [ ( "id", J.string id ) ])
+        , expect = Http.expectWhatever toMsg
+        }
 
 
 getRuns : (Result Http.Error (List Run) -> msg) -> Cmd msg
@@ -142,9 +243,21 @@ getRuns toMsg =
     Http.get { url = "/api/runs", expect = Http.expectJson toMsg (D.list run) }
 
 
-getRun : String -> (Result Http.Error Detail -> msg) -> Cmd msg
-getRun id toMsg =
-    Http.get { url = "/api/run/" ++ id, expect = Http.expectJson toMsg detail }
+{-| A run; `looked`: the steps the plots show, of which those between the rows are then
+told as finely as a plot shows them.
+-}
+getRun : String -> Maybe ( Float, Float ) -> (Result Http.Error Detail -> msg) -> Cmd msg
+getRun id looked toMsg =
+    let
+        asked =
+            case looked of
+                Just ( from, to ) ->
+                    "?from=" ++ String.fromInt (floor from) ++ "&to=" ++ String.fromInt (ceiling to)
+
+                Nothing ->
+                    ""
+    in
+    Http.get { url = "/api/run/" ++ id ++ asked, expect = Http.expectJson toMsg detail }
 
 
 
@@ -219,10 +332,19 @@ metrics =
 
 detail : Decoder Detail
 detail =
-    D.map3 Detail
+    D.map5 Detail
         (D.field "run" run)
         (D.field "steps" (D.list step))
         (D.field "levels" (D.list level))
+        (D.field "link"
+            (D.nullable
+                (D.map2 (\held position -> { chain = held, position = position })
+                    (D.field "chain_id" D.string)
+                    (D.field "position" D.int)
+                )
+            )
+        )
+        (D.field "trace" (D.list (D.map3 Pass (D.index 0 D.int) (D.index 1 D.float) (D.index 2 (D.nullable D.float)))))
 
 
 step : Decoder Step
@@ -235,6 +357,7 @@ step =
         |> with "truth" (D.nullable D.float)
         |> with "d_t" (D.nullable D.float)
         |> with "alive" (D.list D.int)
+        |> with "distinct" (D.list D.int)
 
 
 level : Decoder Level
@@ -243,6 +366,43 @@ level =
         (D.field "level" D.int)
         (D.field "alive" D.int)
         (D.field "truth" D.int)
+
+
+chain : Decoder Chain
+chain =
+    D.succeed Chain
+        |> with "id" D.string
+        |> with "name" D.string
+        |> with "status" D.string
+        |> with "error" (D.nullable D.string)
+        |> with "created" D.float
+        |> with "links" (D.list link)
+        |> with "scheduled" (D.list scheduled)
+
+
+scheduled : Decoder Scheduled
+scheduled =
+    D.map5 Scheduled
+        (D.field "id" D.string)
+        (D.field "from_run" D.string)
+        (D.field "from_seq" D.int)
+        (D.field "position" D.int)
+        (D.field "t" D.float)
+
+
+link : Decoder Link
+link =
+    D.succeed Link
+        |> with "position" D.int
+        |> with "run" run
+        |> with "t_start" D.float
+        |> with "from_run" (D.nullable D.string)
+        |> with "from_seq" (D.nullable D.int)
+        |> with "before" (D.list D.int)
+        |> with "after" (D.list D.int)
+        |> with "alive" (D.list D.int)
+        |> with "curve" (D.list (D.map2 Tuple.pair (D.index 0 D.float) (D.index 1 D.float)))
+        |> with "distinct" (D.list (D.map3 Apart (D.index 0 D.float) (D.index 1 D.int) (D.index 2 D.int)))
 
 
 motion : Decoder Motion

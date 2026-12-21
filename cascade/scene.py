@@ -3,8 +3,10 @@
 The truth is a cascade of the page (CLAUDE.md §1): on every level atoms with every coordinate
 ``N(0, 1/d)``, with weights uniform on the simplex or all equal; an endpoint is a path from the
 origin, ``x_{l+1} = x_l + s_l φ(x_l; θ)``; a datum is an endpoint seen through the law of the
-settings.  The truth and the endpoints are drawn with the generator of NumPy, as they have
-been, so that a seed gives the scene it gave before.
+settings.  With ``--exact`` the truth is of the prior of ``cascade.density.budget``: the atoms
+drawn so are moved and scaled, level by level, to a mean at the origin and a mean square of
+one.  The truth and the endpoints are drawn with the generator of NumPy, as they have been, so
+that a seed gives the scene it gave before.
 """
 
 from __future__ import annotations
@@ -61,6 +63,18 @@ class Scene(Frozen):
     eval_data: ObservedData
     """Held out: a quarter as many as the data, and no fewer than 200."""
 
+    @staticmethod
+    def exactly(atoms: Reals, shares: Reals) -> Reals:
+        """The shifts ``(K, d, 1)`` of a level with the weights ``shares``, moved so that
+        their mean is the origin and scaled so that their mean square is one
+        (``cascade.density.budget``).  A level of one atom has it at the origin: it adds
+        nothing."""
+        own = np.asarray(shares, np.float64)[:, None, None]
+        about = atoms - np.sum(own * atoms, axis=0)
+        if len(atoms) == 1:
+            return np.zeros_like(atoms, np.float32)
+        return (about / np.sqrt(np.sum(own * about**2))).astype(np.float32)
+
     @classmethod
     def drawn(cls, settings: Settings) -> Scene:
         """The scene of ``settings``."""
@@ -76,6 +90,8 @@ class Scene(Frozen):
         ]
         uneven = [rng.dirichlet(np.ones(k)).astype(np.float32) for k in ks]
         shares = [np.full(k, 1.0 / k, np.float32) for k in ks] if settings.equal_weights else uneven
+        if settings.exact:  # the mean of a level at the origin, its mean square one
+            atoms = [cls.exactly(own, share) for own, share in zip(atoms, shares, strict=True)]
 
         def taken(level: int, count: int) -> Reals:
             if settings.equal_weights:
@@ -98,7 +114,8 @@ class Scene(Frozen):
             return ends.astype(np.float32)
 
         law = law_of(settings)
-        fitted, held = seen(settings.n), seen(max(settings.n // 4, 200))
+        fitted = seen(settings.n)
+        held = seen(settings.held_out or max(settings.n // 4, 200))
         if settings.gaussian:
             data, eval_data = jx.asarray(fitted), jx.asarray(held)
         else:  # the endpoints were drawn: the data are seen through the law

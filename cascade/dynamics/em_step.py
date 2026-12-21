@@ -24,7 +24,7 @@ from jax import Array
 from jaxtyping import PRNGKeyArray
 
 from cascade.base import jx
-from cascade.base.geometry import Frozen, Point, Tangent
+from cascade.base.geometry import Cotangent, Frozen, Point, Tangent
 from cascade.base.jx import Scalar
 from cascade.base.riemannian import differential
 from cascade.density.euclidean import LEAST_LOGIT, Coordinates, Level, Logits
@@ -32,7 +32,7 @@ from cascade.density.expectation import Expected, expected
 from cascade.density.model import Model
 from cascade.density.objective import Objective
 from cascade.density.search import PathSearch
-from cascade.dynamics.metric import Fisher
+from cascade.dynamics.metric import Fisher, Metric
 
 __all__ = ["EMStep", "EMStepInfo", "Pace", "retracted"]
 
@@ -45,6 +45,17 @@ class Pace(Frozen):
     halved."""
     noise: float | Scalar = 1.0
     """``ε``: the law the dynamics keep is ``exp(−F / ε)``.  At 1 the posterior."""
+
+    def stepped(
+        self, x: Point[Coordinates], xi: Cotangent[Coordinates], metric: Metric, key: PRNGKeyArray
+    ) -> tuple[Point[Coordinates], Tangent[Coordinates], Coordinates]:
+        """The point after the step from ``x`` down ``xi``, the differential of the potential
+        there, in ``metric``; how far the drift moved every coordinate; and the variance of
+        the noise added to each."""
+        c, epsilon = self.caution, self.noise
+        drift = (-c) * metric.sharp(xi) + (epsilon * c) * metric.divergence()
+        noise = jnp.sqrt(2.0 * epsilon * c) * metric.noise(key)
+        return retracted(x + (drift + noise)), drift, (2.0 * epsilon * c) * metric.cometric()
 
 
 class EMStepInfo(Frozen):
@@ -109,19 +120,17 @@ class EMStep(Frozen):
         self, x: Point[Coordinates], model: Model, found: Expected, batch: Array, key: PRNGKeyArray
     ) -> tuple[Point[Coordinates], EMStepInfo]:
         """The step with the E-step ``found`` at ``x`` given."""
-        c, epsilon = self.pace.caution, self.pace.noise
 
         def held(coordinates: Coordinates) -> Scalar:
             return self.objective(coordinates, model, found, batch)
 
         xi = differential(held, x)[1]
         metric = self.fisher.at(x, model, found, batch, self.objective.priors)
-        drift = (-c) * metric.sharp(xi) + (epsilon * c) * metric.divergence()
-        noise = jnp.sqrt(2.0 * epsilon * c) * metric.noise(key)
+        after, drift, variance = self.pace.stepped(x, xi, metric, key)
         info = EMStepInfo(
             self.objective.potential(x, model, found),
             jnp.mean(found.log_likelihood),
             drift,
-            (2.0 * epsilon * c) * metric.cometric(),
+            variance,
         )
-        return retracted(x + (drift + noise)), info
+        return after, info

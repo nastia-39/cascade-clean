@@ -10,6 +10,8 @@ import Url.Parser as P exposing ((</>))
 type Route
     = Runs
     | OneRun String
+    | Chains
+    | OneChain String
     | NotFound
 
 
@@ -23,6 +25,8 @@ parser =
     P.oneOf
         [ P.map Runs P.top
         , P.map OneRun (P.s "run" </> P.string)
+        , P.map Chains (P.s "chains")
+        , P.map OneChain (P.s "chain" </> P.string)
         ]
 
 
@@ -34,6 +38,12 @@ toPath route =
 
         OneRun id ->
             "/run/" ++ id
+
+        Chains ->
+            "/chains"
+
+        OneChain id ->
+            "/chain/" ++ id
 
         NotFound ->
             "/"

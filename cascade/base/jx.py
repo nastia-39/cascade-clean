@@ -171,6 +171,11 @@ def cond[R](flag: Array | bool, yes: Callable[[], R], no: Callable[[], R]) -> R:
     return jax.lax.cond(flag, yes, no)
 
 
+def switch[R](index: Array | int, branches: Sequence[Callable[[], R]]) -> R:
+    """``jax.lax.switch``: the branch numbered ``index`` called; only the one is computed."""
+    return jax.lax.switch(index, branches)
+
+
 def scan[C, X, Y](f: Callable[[C, X], tuple[C, Y]], init: C, xs: X) -> tuple[C, Y]:
     """``jax.lax.scan``: ``f`` folded over the leading axis of ``xs``, carrying ``C``; the last
     carry and the outputs stacked."""
@@ -259,6 +264,14 @@ def double_precision() -> None:
     """float64 from here on, for the checks against automatic differentiation only: the
     package itself is float32."""
     jax.config.update("jax_enable_x64", True)
+
+
+def doubled(double: bool) -> bool:
+    """float64 on or off from here on; whether it was on.  For the tests of a whole fit,
+    which is float32, beside those that ask for float64."""
+    before = bool(jax.config.read("jax_enable_x64"))
+    jax.config.update("jax_enable_x64", double)
+    return before
 
 
 def asarray(values: object, dtype: DTypeLike = None) -> Array:

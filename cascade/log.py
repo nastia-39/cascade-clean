@@ -16,10 +16,11 @@ from __future__ import annotations
 import dataclasses
 import json
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import zip_longest
 from types import TracebackType
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import jax.numpy as jnp
 import numpy as np
@@ -28,7 +29,14 @@ import numpy.typing as npt
 from cascade.base import jx
 from cascade.base.geometry import Frozen, Point
 from cascade.base.jx import Flag
-from cascade.density.euclidean import Coordinates
+from cascade.density.euclidean import (
+    LEAST_LOGIT,
+    AffineMaps,
+    Coordinates,
+    Level,
+    Logits,
+    Shifts,
+)
 from cascade.density.evaluation import EvalInfo, Evaluation
 from cascade.density.model import Model
 from cascade.dynamics.annealing import Annealing
@@ -38,6 +46,9 @@ from cascade.record.store import Store
 from cascade.scene import Scene
 from cascade.settings import Settings
 from cascade.transport import score as transport
+
+if TYPE_CHECKING:
+    from cascade.trace import Traced
 
 __all__ = ["Kept", "Log", "StepInfo", "StepRow"]
 
@@ -72,6 +83,31 @@ class Kept:
             tuple(np.exp(np.asarray(logged, np.float64)) for logged in point.value.log_weights()),
             tuple(np.pad(atoms, ((0, 0), (0, wide - atoms.shape[1]))) for atoms in flat),
         )
+
+    @classmethod
+    def read(cls, arrays: Mapping[str, npt.NDArray[Any]]) -> Kept:
+        """What ``arrays`` keep, under the names of ``Kept.arrays``."""
+        depth = sum(1 for name in arrays if name.startswith("weights_"))
+        return cls(
+            tuple(np.asarray(arrays[f"weights_{level}"], np.float64) for level in range(depth)),
+            tuple(np.asarray(arrays[f"atoms_{level}"], np.float64) for level in range(depth)),
+        )
+
+    def point(self, d: int, affine: bool) -> Point[Coordinates]:
+        """The point kept, in float32: its atoms shifts of ``R^d``, or under the affine rule
+        maps of it.  A weight of nothing is given the least logit."""
+        levels = list[Level]()
+        for weights, atoms in self.levels:
+            logits = np.log(np.maximum(weights, np.exp(LEAST_LOGIT)))
+            b = jx.asarray(atoms[:, :d], jnp.float32)
+            turned = jx.asarray(atoms[:, d:].reshape(-1, d, d), jnp.float32) if affine else None
+            levels.append(
+                Level(
+                    Shifts(b) if turned is None else AffineMaps(b, turned),
+                    Logits(jx.asarray(logits, jnp.float32)),
+                )
+            )
+        return Point(Coordinates(tuple(levels)))
 
     @property
     def arrays(self) -> dict[str, npt.NDArray[Any]]:
@@ -198,8 +234,11 @@ class Log:
         error: BaseException | None,
         trace: TracebackType | None,
     ) -> None:
-        """A fit left by an error is kept as failed, and the error goes on."""
-        if error is not None:
+        """A fit left by an error is kept as failed, one interrupted by whoever ran it as
+        stopped, and the error goes on."""
+        if isinstance(error, KeyboardInterrupt):
+            self.store.stopped(self.run_id, time.time() - self.began)
+        elif error is not None:
             self.store.failed(
                 self.run_id, time.time() - self.began, repr(error) or type(error).__name__
             )
@@ -220,6 +259,10 @@ class Log:
             row.resolved,
         )
 
+    def traced(self, passes: Traced) -> None:
+        """Every pass since the last row, kept in one batch."""
+        self.store.traced(self.run_id, passes.step, passes.t, passes.nll, passes.potential)
+
     def finished(
         self,
         point: Point[Coordinates],
@@ -238,7 +281,8 @@ class Log:
         if isinstance(scene.cascade.law, Gaussian):
             try:
                 data = np.asarray(scene.data.values)
-                moved = transport(fit.levels, truth.levels, scales, data.shape[1], data)
+                own = np.asarray([float(scale) for scale in model.scales])
+                moved = transport(fit.levels, truth.levels, scales, data.shape[1], data, own)
             except RuntimeError as err:  # a score that cannot be had must not lose the fit
                 print(f"transport distance not scored: {err!r}", flush=True)
         sizes = [  # a level one of the two has not is one atom there, which moves nothing

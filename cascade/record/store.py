@@ -20,6 +20,7 @@ the database is opened for one piece of work at a time, so the two do not hold e
 from __future__ import annotations
 
 import json
+import math
 import re
 import secrets
 import shutil
@@ -62,6 +63,14 @@ CREATE TABLE IF NOT EXISTS steps (
     d_t      REAL,                     -- D_t: KL of the data from the fit, both blurred to t
     PRIMARY KEY (run_id, seq)
 );
+CREATE TABLE IF NOT EXISTS trace (
+    run_id    TEXT NOT NULL REFERENCES runs(id),
+    seq       INTEGER NOT NULL,        -- the step, from 1: every one of the fit
+    t         REAL NOT NULL,
+    nll       REAL,                    -- −ℓ(t)/N on the data
+    potential REAL,                    -- F, what the step descends
+    PRIMARY KEY (run_id, seq)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS results (
     run_id      TEXT NOT NULL REFERENCES runs(id),
     level       INTEGER NOT NULL,      -- −1: the endpoint law
@@ -88,6 +97,35 @@ CREATE TABLE IF NOT EXISTS experiment_runs (
     label         TEXT NOT NULL DEFAULT '',  -- the run's name in this comparison
     position      INTEGER NOT NULL,
     PRIMARY KEY (experiment_id, run_id)
+);
+CREATE TABLE IF NOT EXISTS chains (
+    id       TEXT PRIMARY KEY,         -- eight random hex digits
+    name     TEXT NOT NULL,            -- why the chain was made
+    params   TEXT NOT NULL,            -- JSON: the settings of chain.py
+    status   TEXT NOT NULL,            -- running | done | failed | stopped
+    created  REAL NOT NULL,
+    finished REAL,
+    error    TEXT
+);
+CREATE TABLE IF NOT EXISTS links (
+    chain_id TEXT NOT NULL REFERENCES chains(id),
+    position INTEGER NOT NULL,         -- from 0: the fits before it on its way from the first
+    run_id   TEXT NOT NULL REFERENCES runs(id),
+    from_run TEXT REFERENCES runs(id), -- the fit it starts from a point of; none for the first
+    from_seq INTEGER,                  -- the step of that fit the point was kept at
+    t_start  REAL NOT NULL,            -- the temperature it starts at
+    before   TEXT NOT NULL,            -- JSON: the atoms of every level of that point
+    after    TEXT NOT NULL,            -- JSON: the same once those that are one were made one
+    PRIMARY KEY (chain_id, run_id)     -- a tree has several fits at a position
+);
+CREATE TABLE IF NOT EXISTS scheduled (
+    id       TEXT PRIMARY KEY,         -- eight random hex digits
+    chain_id TEXT NOT NULL REFERENCES chains(id),
+    from_run TEXT NOT NULL REFERENCES runs(id),  -- the fit it is to start from a point of
+    from_seq INTEGER NOT NULL,         -- the step of that fit the point was kept at
+    position INTEGER NOT NULL,         -- its place in the chain: one more than that fit's
+    t        REAL NOT NULL,            -- the temperature of that step
+    created  REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS ui (
     key   TEXT PRIMARY KEY,            -- e.g. 'index.columns'
@@ -152,6 +190,12 @@ class Store:
             kept = {row["name"] for row in db.execute("PRAGMA table_info(steps)")}
             if "d_t" not in kept:  # a store made before D_t was kept
                 db.execute("ALTER TABLE steps ADD COLUMN d_t REAL")
+            keyed = {row["name"] for row in db.execute("PRAGMA table_info(links)") if row["pk"]}
+            if "run_id" not in keyed:  # a store made when a chain had one fit at a position
+                db.execute("ALTER TABLE links RENAME TO links_before")
+                db.executescript(TABLES)
+                db.execute("INSERT INTO links SELECT * FROM links_before")
+                db.execute("DROP TABLE links_before")
 
     @contextmanager
     def _open(self) -> Generator[sqlite3.Connection]:
@@ -277,11 +321,17 @@ class Store:
         """The fit stopped by ``error``: it does not stay ``running``."""
         self._close(run_id, seconds, error)
 
-    def _close(self, run_id: str, seconds: float, error: str | None) -> None:
+    def stopped(self, run_id: str, seconds: float) -> None:
+        """The fit stopped by whoever ran it: no failure, and it does not stay ``running``."""
+        self._close(run_id, seconds, None, "stopped")
+
+    def _close(
+        self, run_id: str, seconds: float, error: str | None, status: str | None = None
+    ) -> None:
         with self._open() as db:
             db.execute(
                 "UPDATE runs SET status = ?, finished = ?, elapsed = ?, error = ? WHERE id = ?",
-                ("failed" if error else "done", time.time(), seconds, error, run_id),
+                (status or ("failed" if error else "done"), time.time(), seconds, error, run_id),
             )
 
     def delete(self, run_id: str) -> bool:
@@ -290,7 +340,7 @@ class Store:
         if self.run(run_id) is None:
             return False
         with self._open() as db:
-            for table in ("steps", "results", "experiment_runs"):
+            for table in ("steps", "trace", "results", "experiment_runs"):
                 db.execute(f"DELETE FROM {table} WHERE run_id = ?", (run_id,))  # noqa: S608
             db.execute("DELETE FROM runs WHERE id = ?", (run_id,))
         shutil.rmtree(self.folder(run_id), ignore_errors=True)
@@ -339,6 +389,56 @@ class Store:
         with self._open() as db:
             row = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
         return None if row is None else _run(row)
+
+    def fitted_scales(self, run_id: str) -> list[float] | None:
+        """The scales of the cascade the run fitted: one for every level where it was fitted
+        with none (``no_scales``), else those of its scene; ``None`` where they were not
+        kept.  What the atoms of its fits kept are multiplied by to move a state."""
+        run = self.run(run_id)
+        if run is None or "scales" not in run["params"]:
+            return None
+        params = run["params"]
+        scales = [float(scale) for scale in params["scales"]]
+        levels = max(len(scales), int(params.get("levels") or 0))
+        return [1.0] * levels if params.get("no_scales") else scales
+
+    def traced(
+        self,
+        run_id: str,
+        seq: npt.NDArray[Any],
+        t: npt.NDArray[Any],
+        nll: npt.NDArray[Any],
+        potential: npt.NDArray[Any],
+    ) -> None:
+        """Steps of a fit one after another, a place of every array each: the temperature,
+        ``−ℓ(t)/N`` on the data and the potential of every one, kept in one batch."""
+        rows = [
+            (run_id, int(step), *(float(v) if math.isfinite(v) else None for v in values))
+            for step, *values in zip(seq, t, nll, potential, strict=True)
+        ]
+        with self._open() as db:
+            db.executemany("INSERT OR REPLACE INTO trace VALUES (?, ?, ?, ?, ?)", rows)
+
+    def trace(
+        self, run_id: str, most: int = 2000, span: tuple[int, int] | None = None
+    ) -> list[dict[str, Any]]:
+        """Every step of a run, hot to cold, or those from ``span[0]`` to ``span[1]``; one
+        in so many where they are more than ``most``, the last among them."""
+        first, last = span or (0, 2**62)
+        with self._open() as db:
+            (count,) = db.execute(
+                "SELECT COUNT(*) FROM trace WHERE run_id = ? AND seq BETWEEN ? AND ?",
+                (run_id, first, last),
+            ).fetchone()
+            stride = max(1, -(-count // most))
+            rows = db.execute(
+                "SELECT seq, t, nll, potential FROM trace WHERE run_id = ?1"
+                " AND seq BETWEEN ?3 AND ?4 AND (seq % ?2 = 0 OR seq = (SELECT MAX(seq)"
+                " FROM trace WHERE run_id = ?1 AND seq BETWEEN ?3 AND ?4))"
+                " ORDER BY seq",
+                (run_id, stride, first, last),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def steps(self, run_id: str, after: int = -1) -> list[dict[str, Any]]:
         """The rows of the temperatures of a run past the ``after``-th, hot to cold."""
@@ -399,6 +499,133 @@ class Store:
             "last_eval": last["eval_nll"],
             "scores": count,
         }
+
+    # --------------------------------------------------------------------------- chains
+    def chain_begun(self, name: str, params: dict[str, Any]) -> str:
+        """A chain of fits begun, ``running``: its id."""
+        chain_id = secrets.token_hex(4)
+        with self._open() as db:
+            db.execute(
+                "INSERT INTO chains (id, name, params, status, created)"
+                " VALUES (?, ?, ?, 'running', ?)",
+                (chain_id, name, json.dumps(params), time.time()),
+            )
+        return chain_id
+
+    def link(
+        self,
+        chain_id: str,
+        position: int,
+        run_id: str,
+        t_start: float,
+        source: tuple[str, int] | None = None,
+        before: list[int] | None = None,
+        after: list[int] | None = None,
+    ) -> None:
+        """A fit of a chain at ``position`` is the run ``run_id``, begun at ``t_start`` from
+        the point the run ``source[0]`` kept at its step ``source[1]``, whose levels had
+        ``before`` atoms and, those that are one made one, ``after``.  The first fit of a
+        chain has no source."""
+        from_run, from_seq = source or (None, None)
+        row = (
+            chain_id,
+            position,
+            run_id,
+            from_run,
+            from_seq,
+            t_start,
+            json.dumps(before or []),
+            json.dumps(after or []),
+        )
+        with self._open() as db:
+            db.execute("INSERT OR REPLACE INTO links VALUES (?, ?, ?, ?, ?, ?, ?, ?)", row)
+
+    def chain_ended(self, chain_id: str, error: str | None = None, stopped: bool = False) -> None:
+        """The chain is over: ``done``, ``failed`` by ``error``, or ``stopped`` by whoever
+        ran it."""
+        status = "stopped" if stopped else "failed" if error else "done"
+        with self._open() as db:
+            db.execute(
+                "UPDATE chains SET status = ?, finished = ?, error = ? WHERE id = ?",
+                (status, time.time(), None if stopped else error, chain_id),
+            )
+
+    def chain_resumed(self, chain_id: str) -> None:
+        """A chain that was over is ``running`` again: fits are being added to it."""
+        with self._open() as db:
+            db.execute(
+                "UPDATE chains SET status = 'running', finished = NULL, error = NULL WHERE id = ?",
+                (chain_id,),
+            )
+
+    def schedule(self, run_id: str, seq: int) -> str:
+        """A fit of a level more scheduled, to start from the point the fit ``run_id`` of a
+        chain kept at its step ``seq`` (``cascade.scheduled`` makes it): its id.  Refused
+        where the run is no fit of a chain or kept no point there."""
+        link = self.link_of(run_id)
+        if link is None:
+            raise ValueError(f"the run {run_id} is no fit of a chain")
+        if not (self.folder(run_id) / f"{seq:06d}.npz").is_file():
+            raise ValueError(f"the run {run_id} kept no point at step {seq}")
+        scheduled_id = secrets.token_hex(4)
+        with self._open() as db:
+            row = db.execute(
+                "SELECT t FROM steps WHERE run_id = ? AND seq = ?", (run_id, seq)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"the run {run_id} kept no point at step {seq}")
+            db.execute(
+                "INSERT INTO scheduled VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (scheduled_id, link["chain_id"], run_id, seq, link["position"] + 1, row["t"],
+                 time.time()),
+            )  # fmt: skip
+        return scheduled_id
+
+    def scheduled(self) -> list[dict[str, Any]]:
+        """The fits scheduled and not begun, the oldest first."""
+        with self._open() as db:
+            rows = db.execute("SELECT * FROM scheduled ORDER BY created, id").fetchall()
+        return [dict(row) for row in rows]
+
+    def unschedule(self, scheduled_id: str) -> None:
+        """A fit scheduled is so no more: it is being begun, or is not wanted."""
+        with self._open() as db:
+            db.execute("DELETE FROM scheduled WHERE id = ?", (scheduled_id,))
+
+    def kept(self, run_id: str, seq: int) -> dict[str, npt.NDArray[Any]]:
+        """The arrays kept with the step ``seq`` of a run: the point it left."""
+        with np.load(self.folder(run_id) / f"{seq:06d}.npz") as arrays:
+            return {name: arrays[name] for name in arrays.files}
+
+    def chains(self) -> list[dict[str, Any]]:
+        """Every chain, the latest first, its settings read."""
+        with self._open() as db:
+            rows = db.execute("SELECT * FROM chains ORDER BY created DESC, id").fetchall()
+        return [{**dict(row), "params": json.loads(row["params"])} for row in rows]
+
+    def chain(self, chain_id: str) -> dict[str, Any] | None:
+        """One chain, or ``None``."""
+        found = [chain for chain in self.chains() if chain["id"] == chain_id]
+        return found[0] if found else None
+
+    def links(self, chain_id: str) -> list[dict[str, Any]]:
+        """The fits of a chain, the first first."""
+        with self._open() as db:
+            rows = db.execute(
+                "SELECT * FROM links WHERE chain_id = ? ORDER BY position, rowid", (chain_id,)
+            ).fetchall()
+        return [
+            {**dict(row), "before": json.loads(row["before"]), "after": json.loads(row["after"])}
+            for row in rows
+        ]
+
+    def link_of(self, run_id: str) -> dict[str, Any] | None:
+        """The chain a run is a fit of and its place there, or ``None``."""
+        with self._open() as db:
+            row = db.execute(
+                "SELECT chain_id, position FROM links WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        return None if row is None else dict(row)
 
     def ends(self) -> dict[str, dict[str, Any]]:
         """Where every run stands, by its id: the last row kept of it (``steps``, ``t``,

@@ -101,6 +101,7 @@ class Motion:
         scene = np.load(folder / "scene.npz")
         data = np.asarray(scene["data"], float)
         scales, view = np.asarray(scene["scales"], float), View.of(data)
+        fitted = np.asarray(self.store.fitted_scales(run_id) or scales, float)
         d = data.shape[1]
         kept = [row for row in self.store.snapshots(run_id) if row["seq"] >= 0]
         stride = max(1, -(-len(kept) // FRAMES))
@@ -109,7 +110,7 @@ class Motion:
         for row in shown:
             path: Path = row["path"]
             if path not in self.read and path.is_file():
-                self.read[path] = view.seen(*self.endpoints(np.load(path), scales, d))
+                self.read[path] = view.seen(*self.endpoints(np.load(path), fitted, d))
             if path in self.read:
                 frames.append({"seq": row["seq"], "t": row["t"], "dots": self.read[path]})
         truth = view.seen(*self.endpoints(scene, scales, d)) if "weights_0" in scene else []

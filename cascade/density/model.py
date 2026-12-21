@@ -68,6 +68,14 @@ class Model[D: ObservedData = Any](Frozen):
         scales = jx.asarray([rho ** (index + 1) for index in range(depth)], dtype)
         return Model(scales, law, law.temperature)
 
+    @classmethod
+    def unscaled[E: ObservedData](
+        cls, depth: int, law: Observation[E], dtype: jx.DTypeLike = None
+    ) -> Model[E]:
+        """Every scale one: a level adds what its atoms are, ``x ← x + φ(x)``, and no level
+        is told from another by a scale.  With data of the law ``law``, at their temperature."""
+        return Model(jx.ones((depth,), dtype), law, law.temperature)
+
     @property
     def dtype(self) -> jx.DTypeLike:
         """The numbers the states are held in: those of the scales."""

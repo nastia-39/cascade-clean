@@ -118,8 +118,12 @@ def test_passes_until_one_is_due_are_the_passes_one_by_one() -> None:
     passes taken one by one are."""
     loop, annealing, theta = loop_of(every=3, least=5)
     single, point, came, scored = annealing, theta, list[int](), list[int]()
+    traced, potentials, alone = list[int](), list[float](), list[float]()
     while bool(annealing.unfinished):
-        annealing, theta, info = loop.until_due(annealing, theta)
+        annealing, theta, info, trace = loop.until_due(annealing, theta)
+        passes = trace.to_numpy()
+        traced.extend(int(step) for step in passes.step)
+        potentials.extend(float(value) for value in passes.potential)
         assert bool(info.due(3))
         came.append(int(info.annealing.taken) + 1)
         scored.extend([came[-1]] if bool(info.evaluated.made) else [])
@@ -127,9 +131,12 @@ def test_passes_until_one_is_due_are_the_passes_one_by_one() -> None:
         while int(single.taken) < int(annealing.taken):
             single, point, last = loop.passed(single, point)
             singly.append(last)
+            alone.append(float(last.em.potential))
         np.testing.assert_allclose(leaves(theta), leaves(point), rtol=1e-9, atol=1e-12)
         np.testing.assert_allclose(info.em.potential, singly[-1].em.potential, rtol=1e-9)
     assert came == [3, 5, 6, 9, 10, 12, 15] and scored == [5, 10, 15]
+    assert traced == list(range(1, 16))  # every pass is told, once
+    np.testing.assert_allclose(potentials, alone, rtol=1e-6)
     assert int(annealing.taken) == 15 and not bool(single.unfinished)
 
 
@@ -169,3 +176,21 @@ def test_a_bare_pass_sees_the_data_as_they_are() -> None:
     np.testing.assert_allclose(leaves(after_one), leaves(alone), rtol=1e-12)
     np.testing.assert_allclose(info.em.potential, em.potential, rtol=1e-12)
     assert not np.allclose(leaves(after_one), leaves(loop.passed(annealing, theta)[1]))
+
+
+def test_an_exact_truth_has_every_level_at_its_budget():
+    """With ``--exact`` the mean of every level of the truth is the origin and its mean
+    square one, under its weights; without, the scene is the one the seed gave before."""
+    told = Settings(name="exact budgets", ks=(4, 3), d=6, n=40, sigma=0.01)
+    exact = Scene.drawn(dataclasses.replace(told, exact=True))
+    for level in exact.truth.value.levels:
+        weights = np.exp(np.asarray(level.logits.log_weights()))[:, None]
+        shifts = np.asarray(level.atoms.rows())[:, :, 0]
+        np.testing.assert_allclose(np.sum(weights * shifts, axis=0), 0.0, atol=1e-6)
+        np.testing.assert_allclose(np.sum(weights * shifts**2), 1.0, rtol=1e-5)
+    alone = Scene.drawn(dataclasses.replace(told, ks=(1, 4), exact=True)).truth.value.levels
+    np.testing.assert_array_equal(np.asarray(alone.first.atoms.rows()), 0.0)
+    with pytest.raises(SystemExit):
+        dataclasses.replace(told, exact=True, affine=True, equal_weights=True).checked()
+    with pytest.raises(SystemExit):
+        dataclasses.replace(told, no_scales=True, budget=True).checked()

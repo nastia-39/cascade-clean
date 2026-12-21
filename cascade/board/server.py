@@ -7,7 +7,10 @@ Standard library only.
 
     GET /api/runs        every run, the latest first: what the table of the runs shows
     GET /api/run/<id>    one run: the same, with the rows kept of it and its levels
+    GET /api/chains      every chain with its fits
     GET /api/motion/<id> its particles at the steps kept, over the data and the truth
+    POST /api/schedule   {"run", "seq"}: a fit of a level more scheduled from that point
+    POST /api/unschedule {"id"}: a fit scheduled is so no more
     GET /board.js        the Elm app compiled
     GET <anything else>  the page the app runs in: the app reads the address itself
 
@@ -27,7 +30,9 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
+from cascade.board.distinct import Distinct
 from cascade.board.motion import Motion
 from cascade.record.labels import method_label
 from cascade.record.store import Store
@@ -81,6 +86,7 @@ class Board:
     def __init__(self, store: Store) -> None:
         self.store = store
         self.motion = Motion(store)
+        self.distinct = Distinct(store)
 
     def get(self, address: str) -> Answer:
         """The answer to ``GET address``."""
@@ -94,18 +100,47 @@ class Board:
             return Answer.json(
                 [self.told(run, ends.get(run["id"], {})) for run in self.store.runs()]
             )
+        if parts == ["api", "chains"]:
+            return Answer.json(self.chains())
         if len(parts) == 3 and parts[1] == "run":
-            return self.run(parts[2])
+            return self.run(parts[2], self.span(address))
         if len(parts) == 3 and parts[1] == "motion":
             moved = self.motion.of(parts[2]) if self.store.run(parts[2]) else None
             return Answer.missing() if moved is None else Answer.json(moved)
         return Answer.missing()
 
-    def run(self, run_id: str) -> Answer:
-        """One run with the rows kept of it and, where it has ended, its levels."""
+    def post(self, address: str, body: str) -> Answer:
+        """The answer to ``POST address`` with ``body``: a fit scheduled from a point kept
+        (``cascade.scheduled`` makes it), or one scheduled dropped."""
+        try:
+            said: Any = json.loads(body)
+            if address == "/api/schedule":
+                return Answer.json({"id": self.store.schedule(str(said["run"]), int(said["seq"]))})
+            if address == "/api/unschedule":
+                self.store.unschedule(str(said["id"]))
+                return Answer.json({})
+        except (ValueError, KeyError, TypeError) as error:
+            return Answer.json({"error": str(error)}, 400)
+        return Answer.missing()
+
+    @staticmethod
+    def span(address: str) -> tuple[int, int] | None:
+        """The steps an address asks for alone (``?from=..&to=..``), or ``None``."""
+        asked = parse_qs(urlsplit(address).query)
+        try:
+            return int(float(asked["from"][0])), int(float(asked["to"][0])) + 1
+        except KeyError, ValueError:
+            return None
+
+    def run(self, run_id: str, span: tuple[int, int] | None = None) -> Answer:
+        """One run with the rows kept of it and, where it has ended, its levels.  Its steps
+        between the rows are thinned to what a plot shows: those of ``span`` alone where
+        it is given, so that a part of the run looked at is told step by step.  A row kept
+        with its fit tells the atoms of every level that are apart (``distinct``)."""
         run = self.store.run(run_id)
         if run is None:
             return Answer.missing()
+        apart = self.distinct.of(run_id)
         levels = [
             {"level": row["level"], "alive": row["alive"], "truth": row["truth_atoms"]}
             for row in self.store.results(run_id)
@@ -120,11 +155,58 @@ class Board:
                 "truth": row["eval_target_nll"],
                 "d_t": row["d_t"],
                 "alive": row["alive"],
+                "distinct": apart.get(row["seq"], []),
             }
             for row in self.store.steps(run_id)
         ]
         told = self.told(run, self.store.ends().get(run_id, {}))
-        return Answer.json({"run": told, "steps": steps, "levels": levels})
+        link = self.store.link_of(run_id)
+        trace = [[row["seq"], row["t"], row["nll"]] for row in self.store.trace(run_id, 3000, span)]
+        return Answer.json(
+            {"run": told, "steps": steps, "levels": levels, "link": link, "trace": trace}
+        )
+
+    def chains(self) -> list[dict[str, Any]]:
+        """Every chain with its fits, the latest first: of each fit the run, where it was
+        begun from, ``D_t`` against ``t`` at the steps it was scored at, and the atoms of its
+        last level that are apart at the steps kept, ``[t, atoms, step]`` each
+        (``cascade.board.distinct``); and the fits scheduled from points of it."""
+        ends = self.store.ends()
+        runs = {run["id"]: run for run in self.store.runs()}
+        scheduled = self.store.scheduled()
+        return [
+            {
+                "id": chain["id"],
+                "name": chain["name"],
+                "status": chain["status"],
+                "error": chain["error"],
+                "created": chain["created"],
+                "links": [
+                    {
+                        "position": link["position"],
+                        "run": self.told(runs[link["run_id"]], ends.get(link["run_id"], {})),
+                        "t_start": link["t_start"],
+                        "from_run": link["from_run"],
+                        "from_seq": link["from_seq"],
+                        "before": link["before"],
+                        "after": link["after"],
+                        "alive": ([[], *(row["alive"] for row in rows)])[-1],
+                        "curve": [[row["t"], row["d_t"]] for row in rows if row["d_t"] is not None],
+                        "distinct": [
+                            [row["t"], apart[row["seq"]][-1], row["seq"]]
+                            for row in rows
+                            if row["seq"] in apart
+                        ],
+                    }
+                    for link in self.store.links(chain["id"])
+                    if link["run_id"] in runs
+                    for rows in [self.store.steps(link["run_id"])]
+                    for apart in [self.distinct.of(link["run_id"])]
+                ],
+                "scheduled": [row for row in scheduled if row["chain_id"] == chain["id"]],
+            }
+            for chain in self.store.chains()
+        ]
 
     @staticmethod
     def told(run: dict[str, Any], end: dict[str, Any]) -> dict[str, Any]:
@@ -183,6 +265,16 @@ class Serving(BaseHTTPRequestHandler):
         self.send_header("Content-Type", answer.kind)
         self.send_header("Content-Length", str(len(sent)))
         self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(sent)
+
+    def do_POST(self) -> None:  # noqa: N802 — the name the server calls
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+        answer = self.board.post(self.path, body)
+        sent = answer.body.encode()
+        self.send_response(answer.status)
+        self.send_header("Content-Type", answer.kind)
+        self.send_header("Content-Length", str(len(sent)))
         self.end_headers()
         self.wfile.write(sent)
 

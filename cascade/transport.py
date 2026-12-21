@@ -85,14 +85,17 @@ def score(
     scales: np.ndarray,
     d: int,
     y: np.ndarray,
+    fitted: np.ndarray | None = None,
 ) -> tuple[float, float] | None:
-    """``(W₂, its floor)``, or ``None`` when there are too many paths to enumerate."""
+    """``(W₂, its floor)``, or ``None`` when there are too many paths to enumerate.
+    ``fitted``: the scales of the fit, where they are not those of the truth."""
     counts = int(np.prod([int((np.asarray(w) > 0).sum()) for w, _ in fit_levels]))
     true_paths = int(np.prod([int((np.asarray(w) > 0).sum()) for w, _ in truth_levels]))
     if max(counts, true_paths) * true_paths > MAX_PAIRS or true_paths < 2:
         return None
     xt, pt = endpoints(truth_levels, scales, d)
-    xf, pf = endpoints(fit_levels, scales[: len(fit_levels)], d)  # it may have fewer levels
+    own = scales if fitted is None else fitted
+    xf, pf = endpoints(fit_levels, own[: len(fit_levels)], d)  # it may have fewer levels
     ks = [int((np.asarray(w) > 0).sum()) for w, _ in truth_levels]
     pc = counted(xt, ks, np.asarray(y, float))
     keep = pc > 0

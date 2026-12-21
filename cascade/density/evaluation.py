@@ -16,6 +16,7 @@ from jax import Array
 from cascade.base import jx
 from cascade.base.geometry import Frozen, Point
 from cascade.base.jx import Flag, Scalar
+from cascade.density.current import Current
 from cascade.density.euclidean import Coordinates
 from cascade.density.expectation import expected
 from cascade.density.model import Model
@@ -62,6 +63,10 @@ class Evaluation[D: ObservedData = Any](Frozen):
     the model of the point."""
     resolved: Resolved | None = None
     """What tells ``D_t`` of every point scored; none: it is not told."""
+    current: Current | None = None
+    """Where the fit is of one level at a temperature (``cascade.density.current``): the
+    point is scored as the cascade up to that level, as it is stepped.  The reference is
+    scored whole."""
 
     def listed(self, x: Point[Coordinates], model: Model[D], data: D) -> Array:
         """``(N,)``: ``−log p`` of every datum of ``data`` as they are, for the point ``x`` of
@@ -70,11 +75,18 @@ class Evaluation[D: ObservedData = Any](Frozen):
         judged = model.at(model.law.judged(model.temperature))
         return -expected(x, judged, data.values, self.search).log_likelihood
 
+    def own(self, x: Point[Coordinates], model: Model[D], data: D) -> Array:
+        """``listed`` for the point that is fitted: as the cascade up to the level fitted at
+        the temperature of ``model``, where the fit is of one level at a temperature."""
+        if self.current is None:
+            return self.listed(x, model, data)
+        return self.current.each(x, model, lambda point, its: self.listed(point, its, data))
+
     @jx.compiled
     def __call__(self, x: Point[Coordinates], model: Model[D], data: D) -> EvalInfo:
         """The score of ``x``, that of the reference at the temperature of ``model``, and
         ``D_t`` of ``x`` where it is asked."""
-        score = jnp.mean(self.listed(x, model, data))
+        score = jnp.mean(self.own(x, model, data))
         endless = jx.zeros((), score.dtype) + jnp.inf
         resolved = endless if self.resolved is None else self.resolved(x, model, data.values)
         if self.reference is None:
@@ -91,6 +103,6 @@ class Evaluation[D: ObservedData = Any](Frozen):
         if self.reference is None:
             raise ValueError("an evaluation without a reference has no divergence")
         point, its = self.reference
-        apart = self.listed(x, model, data) - self.listed(point, its.at(model.temperature), data)
+        apart = self.own(x, model, data) - self.listed(point, its.at(model.temperature), data)
         count = apart.shape[0]
         return jnp.mean(apart), jnp.std(apart, ddof=1) / jnp.sqrt(count)

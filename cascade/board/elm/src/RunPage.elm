@@ -1,4 +1,4 @@
-module RunPage exposing (Model, Msg, init, subscriptions, update, view)
+module RunPage exposing (Model, Msg(..), init, subscriptions, update, view)
 
 {-| The page of one run: what it is, where it stands, its particles as it went, and its rows
 plotted against the step.
@@ -27,13 +27,14 @@ type alias Model =
     { chosen : Maybe Int -- which of the steps drawn is shown; none: the last, as it comes
     , playing : Bool
     , zoom : Maybe ( Float, Float ) -- the steps the plots show; none: all of them
-    , band : Maybe ( Float, Float ) -- the steps being dragged across on a plot
+    , picked : Maybe Step -- the step chosen on the plot of the atoms apart
+    , scheduled : List Int -- the steps a fit of a level more was scheduled from, on this page
     }
 
 
 init : Model
 init =
-    { chosen = Nothing, playing = False, zoom = Nothing, band = Nothing }
+    { chosen = Nothing, playing = False, zoom = Nothing, picked = Nothing, scheduled = [] }
 
 
 
@@ -45,10 +46,9 @@ type Msg
     | Chose Int
     | Played
     | Moved
-    | Pressed Float
-    | Dragged Float
-    | Released
-    | Unzoomed
+    | Zoomed (Maybe ( Float, Float ))
+    | Picked (Maybe Step)
+    | Schedule Step -- the page that holds this one asks the server (`Main`)
 
 
 {-| `frames`: how many steps of the run are drawn.
@@ -56,6 +56,12 @@ type Msg
 update : Int -> Msg -> Model -> Model
 update frames msg model =
     case msg of
+        Picked step ->
+            { model | picked = step }
+
+        Schedule step ->
+            { model | picked = Nothing, scheduled = model.scheduled ++ [ step.seq ] }
+
         Slid said ->
             { model | chosen = String.toInt said, playing = False }
 
@@ -81,26 +87,8 @@ update frames msg model =
                 Nothing ->
                     { model | playing = False }
 
-        Pressed step ->
-            { model | band = Just ( step, step ) }
-
-        Dragged step ->
-            { model | band = Maybe.map (\( from, _ ) -> ( from, step )) model.band }
-
-        Released ->
-            case model.band of
-                Just ( from, to ) ->
-                    if abs (to - from) >= 1 then
-                        { model | band = Nothing, zoom = Just ( min from to, max from to ) }
-
-                    else
-                        { model | band = Nothing }
-
-                Nothing ->
-                    model
-
-        Unzoomed ->
-            { model | zoom = Nothing, band = Nothing }
+        Zoomed looked ->
+            { model | zoom = looked }
 
 
 {-| Where playing starts from: the step chosen, or the first where it is the last.
@@ -151,18 +139,13 @@ view context model detail motion =
             Maybe.map (.seq >> toFloat) frame
 
         zoom =
-            { range = model.zoom
-            , band = model.band
-            , pressed = Pressed
-            , dragged = Dragged
-            , released = Released
-            , reset = Unzoomed
-            }
+            { range = model.zoom, changed = Zoomed }
     in
     div []
         [ a [ class "back", href (Route.toPath Route.Runs) ] [ text "← All runs" ]
         , div [ class "head" ] [ h1 [] [ text run.name ], Parts.statusPill run ]
         , p [ class "meta" ] [ text (run.id ++ " · added " ++ Parts.added context run ++ " · " ++ Parts.elapsed context run) ]
+        , chained detail
         , settings "data" (dataPairs run.data)
         , settings "params" (List.map (Parts.kv "") run.params)
         , failure run
@@ -172,13 +155,14 @@ view context model detail motion =
             [ dynamics model detail motion frames place frame ]
         , zoomed model
         , Parts.card "−log p a datum"
-            "on the data and on the held-out data, with the truth's on the held-out"
+            "on the data at every step, and on the held-out data with the truth's at the end of every temperature"
             [ Chart.view
                 { scale = Chart.Linear
                 , cursor = cursor
                 , zoom = zoom
+                , axis = Chart.steps
                 , series =
-                    [ { name = "data", class = "nll", lowest = False, points = against .nll detail.steps }
+                    [ { name = "data", class = "nll", lowest = False, points = every .nll .nll detail }
                     , { name = "held-out", class = "eval", lowest = False, points = against .heldOut detail.steps }
                     , { name = "truth, held-out", class = "truth", lowest = False, points = against .truth detail.steps }
                     ]
@@ -190,6 +174,7 @@ view context model detail motion =
                 { scale = Chart.Linear
                 , cursor = cursor
                 , zoom = zoom
+                , axis = Chart.steps
                 , series = [ { name = "D_t", class = "resolved", lowest = True, points = against .dT detail.steps } ]
                 }
             ]
@@ -199,11 +184,131 @@ view context model detail motion =
                 { scale = Chart.Log
                 , cursor = cursor
                 , zoom = zoom
-                , series = [ { name = "t", class = "temp", lowest = False, points = against (.t >> Just) detail.steps } ]
+                , axis = Chart.steps
+                , series = [ { name = "t", class = "temp", lowest = False, points = every (.t >> Just) (.t >> Just) detail } ]
                 }
             ]
+        , Parts.card "Distinct atoms"
+            ("of every level, at the steps a fit was kept: atoms nearer than the chain's merge distance count as one"
+                ++ (if detail.link == Nothing then
+                        ""
+
+                    else
+                        ". Click a point to schedule a fit of a level more from it"
+                   )
+            )
+            ((if detail.link == Nothing then
+                Chart.view
+
+              else
+                Chart.pickable (\_ point -> Picked (List.head (List.drop point (keptIn model.zoom detail.steps))))
+             )
+                { scale = Chart.Linear
+                , cursor = cursor
+                , zoom = zoom
+                , axis = Chart.steps
+                , series = apart detail.steps
+                }
+                :: branching model detail
+            )
         , Parts.card "Atoms per level" "" [ levels detail ]
         ]
+
+
+{-| The steps a fit was kept at, of those the plots show: the points of the plot of the atoms
+apart, in its order.
+-}
+keptIn : Maybe ( Float, Float ) -> List Step -> List Step
+keptIn looked steps =
+    let
+        shown step =
+            case looked of
+                Just ( from, to ) ->
+                    toFloat step.seq >= from && toFloat step.seq <= to
+
+                Nothing ->
+                    True
+    in
+    List.filter (\step -> not (List.isEmpty step.distinct) && shown step) steps
+
+
+{-| Under the plot of the atoms apart: the step chosen with what schedules a fit from it, and
+the steps fits were scheduled from.
+-}
+branching : Model -> Detail -> List (Html Msg)
+branching model detail =
+    let
+        chosen =
+            case model.picked of
+                Just step ->
+                    [ div [ class "pick" ]
+                        [ text
+                            ("from step "
+                                ++ Format.count step.seq
+                                ++ ": t* = "
+                                ++ Format.number step.t
+                                ++ ", distinct atoms "
+                                ++ String.join " " (List.map String.fromInt step.distinct)
+                            )
+                        , button [ onClick (Schedule step) ] [ text "Schedule a fit of a level more" ]
+                        , button [ onClick (Picked Nothing) ] [ text "Cancel" ]
+                        ]
+                    ]
+
+                Nothing ->
+                    []
+
+        said seq =
+            div [ class "pick" ]
+                [ span [ class "status status-scheduled" ] [ text "scheduled" ]
+                , text ("a fit of a level more from step " ++ Format.count seq ++ ": see ")
+                , case detail.link of
+                    Just link ->
+                        a [ href (Route.toPath (Route.OneChain link.chain)) ] [ text ("the chain " ++ link.chain) ]
+
+                    Nothing ->
+                        text ""
+                ]
+    in
+    chosen ++ List.map said model.scheduled
+
+
+{-| The atoms of every level that are apart, at the steps a fit was kept.
+-}
+apart : List Step -> List Chart.Series
+apart steps =
+    let
+        depth =
+            Maybe.withDefault 0 (List.maximum (List.map (.distinct >> List.length) steps))
+
+        of_ level =
+            { name = "level " ++ String.fromInt level
+            , class = "link" ++ String.fromInt (modBy 5 level)
+            , lowest = False
+            , points =
+                List.filterMap
+                    (\step -> Maybe.map (\count -> ( toFloat step.seq, toFloat count )) (List.head (List.drop level step.distinct)))
+                    steps
+            }
+    in
+    List.map of_ (List.range 0 (depth - 1))
+
+
+
+-- THE CHAIN IT IS OF
+
+
+chained : Detail -> Html msg
+chained detail =
+    case detail.link of
+        Just link ->
+            p [ class "meta" ]
+                [ text ("link " ++ String.fromInt link.position ++ " of the chain ")
+                , a [ href (Route.toPath (Route.OneChain link.chain)) ] [ text link.chain ]
+                ]
+
+        Nothing ->
+            text ""
 
 
 
@@ -218,11 +323,11 @@ zoomed model =
         (case model.zoom of
             Just ( from, to ) ->
                 [ span [ class "info" ] [ text ("steps " ++ Format.count (round from) ++ " to " ++ Format.count (round to)) ]
-                , button [ onClick Unzoomed ] [ text "All steps" ]
+                , button [ onClick (Zoomed Nothing) ] [ text "All steps" ]
                 ]
 
             Nothing ->
-                [ span [ class "info" ] [ text "drag across a plot to look at those steps alone; double-click to see all" ] ]
+                [ span [ class "info" ] [ text "drag a box on a plot to look at it alone: every plot then shows those steps; double-click to see all" ] ]
         )
 
 
@@ -421,6 +526,18 @@ tile name value =
 against : (Step -> Maybe Float) -> List Step -> List ( Float, Float )
 against read steps =
     List.filterMap (\step -> Maybe.map (Tuple.pair (toFloat step.seq)) (read step)) steps
+
+
+{-| A number of every step of the run against its place; of the rows kept alone for a run
+whose steps between were not kept.
+-}
+every : (Api.Pass -> Maybe Float) -> (Step -> Maybe Float) -> Detail -> List ( Float, Float )
+every read kept detail =
+    if List.isEmpty detail.trace then
+        against kept detail.steps
+
+    else
+        List.filterMap (\pass -> Maybe.map (Tuple.pair (toFloat pass.seq)) (read pass)) detail.trace
 
 
 failure : Run -> Html msg

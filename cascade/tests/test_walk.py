@@ -29,6 +29,10 @@ from cascade.base.riemannian import (  # noqa: E402
     differential,
     pair,
 )
+from cascade.density.ahead import Ahead  # noqa: E402
+from cascade.density.budget import Budget  # noqa: E402
+from cascade.density.current import Current  # noqa: E402
+from cascade.density.drawn import Drawn  # noqa: E402
 from cascade.density.euclidean import (  # noqa: E402
     LEAST_LOGIT,
     AffineMaps,
@@ -39,12 +43,19 @@ from cascade.density.euclidean import (  # noqa: E402
 )
 from cascade.density.evaluation import EvalInfo, Evaluation  # noqa: E402
 from cascade.density.expectation import Expected, expected  # noqa: E402
+from cascade.density.factorized import Factorized  # noqa: E402
 from cascade.density.model import Model  # noqa: E402
 from cascade.density.objective import Objective, PriorTerms  # noqa: E402
+from cascade.density.opened import Opened  # noqa: E402
+from cascade.density.paired import Paired  # noqa: E402
 from cascade.density.resolved import Resolved  # noqa: E402
-from cascade.density.search import Beam, Whole  # noqa: E402
+from cascade.density.search import Beam, Fan, Whole  # noqa: E402
 from cascade.dynamics.annealing import Annealing, Cooling, Rest, Sway  # noqa: E402
+from cascade.dynamics.budgeted_step import BudgetedStep  # noqa: E402
+from cascade.dynamics.current_step import CurrentStep  # noqa: E402
+from cascade.dynamics.drawn_step import DrawnStep  # noqa: E402
 from cascade.dynamics.em_step import EMStep, EMStepInfo, Pace, retracted  # noqa: E402
+from cascade.dynamics.factorized_step import FactorizedStep  # noqa: E402
 from cascade.dynamics.held import Held  # noqa: E402
 from cascade.dynamics.metric import (  # noqa: E402
     Blocks,
@@ -53,7 +64,9 @@ from cascade.dynamics.metric import (  # noqa: E402
     empirical_fisher,
     seen_by_levels,
 )
+from cascade.dynamics.paired_step import PairedStep  # noqa: E402
 from cascade.dynamics.stiffness import stiffest  # noqa: E402
+from cascade.dynamics.tangled import Tangled  # noqa: E402
 from cascade.laws.data import RealData  # noqa: E402
 from cascade.laws.gaussian import Gaussian  # noqa: E402
 
@@ -409,6 +422,34 @@ def test_the_states_along_a_path_are_those_of_the_recursion_written_out(affine: 
 
 
 # ------------------------------------------------------------------------------ the E-step
+@RULES
+def test_a_fan_lists_every_atom_of_the_last_level_after_its_prefixes(affine: bool):
+    """With every prefix a fan is every path.  With fewer it lists whole prefixes: each with
+    every atom of the last level, so that atoms of it that are one take no share from other
+    prefixes, as they do from the heaviest paths."""
+    model, x, data = scene(3, 3, affine)
+    whole = expected(x, model, data, Whole())
+    every = expected(x, model, data, Fan(9))
+    assert every.paths.value.shape == (COUNT, 27, 3)
+    np.testing.assert_allclose(every.log_likelihood, whole.log_likelihood, rtol=1e-9)
+
+    def narrow(point: Point[Coordinates]) -> Expected:
+        return expected(point, model, data, Fan(2))
+
+    found = jx.compiled(narrow)(x)
+    assert found.paths.value.shape == (COUNT, 6, 3)
+    for paths in np.asarray(found.paths.value):
+        prefixes = {(int(path[0]), int(path[1])) for path in paths}
+        assert len(prefixes) == 2
+        assert sorted(tuple(int(atom) for atom in path) for path in paths) == sorted(
+            (*prefix, atom) for prefix in prefixes for atom in range(3)
+        )
+    np.testing.assert_allclose(jnp.sum(found.shares, axis=1), 1.0, rtol=1e-9)
+    assert bool(jnp.all(found.log_likelihood <= whole.log_likelihood + 1e-9))
+    shallow, start, seen = scene(1, 3, affine)
+    assert expected(start, shallow, seen, Fan(2)).paths.value.shape == (COUNT, 3, 1)
+
+
 @RULES
 def test_the_e_step_finds_the_paths_anew(affine: bool):
     """With every path the likelihood is the whole sum.  A beam that keeps every prefix finds
@@ -1079,4 +1120,304 @@ def test_the_data_as_atoms_are_at_no_distance_from_the_data_at_any_resolution():
     np.testing.assert_allclose(scored.resolved, resolved(centred, model.at(0.5), held))
     assert not bool(
         jnp.isfinite(Evaluation(Whole(), None)(centred, model, RealData(held)).resolved)
+    )
+
+
+def test_the_tangled_metric_of_shifts_is_that_of_the_data_held():
+    """A row of a shift is one coordinate: the two metrics give one step."""
+    model, x, data = scene(2, 4, False)
+    terms, pace = PriorTerms(prior=1e-3, dirichlet=1e-3), Pace(caution=0.3, noise=0.0)
+    alone, _ = EMStep(Objective(terms), Held(), Whole(), pace)(x, model, data, jx.key(0))
+    together, _ = EMStep(Objective(terms), Tangled(), Whole(), pace)(x, model, data, jx.key(0))
+    np.testing.assert_allclose(leaves(together), leaves(alone), rtol=1e-9, atol=1e-12)
+
+
+def test_a_step_in_the_tangled_metric_is_a_newton_step_of_the_last_level():
+    """Affine maps of two levels, the shares held: for the atoms of the last level the
+    metric is the second differential of the objective in their rows, whole, so that
+    ``G⁻¹ dF`` is where a Newton step goes; the diagonal metric is not."""
+    model, x, data = scene(2, 6, True)
+    terms = PriorTerms(prior=1e-3, dirichlet=0.0)
+    objective, found = Objective(terms), expected(x, model, data, Whole())
+    first, last = x.value.levels
+    assert isinstance(last.atoms, AffineMaps)
+    rows = last.atoms.rows()
+
+    def held(given: Array) -> Array:
+        moved = Level(AffineMaps.of_rows(given.reshape(rows.shape)), last.logits)
+        return objective(Coordinates((first, moved)), model, found, data)
+
+    flat = rows.reshape(-1)
+    newton = jx.asarray(np.linalg.solve(jx.hessian(held, flat), jx.grad(held)(flat)))
+    xi = differential(lambda c: objective(c, model, found, data), x)[1]
+    risen = Tangled().at(x, model, found, data, terms).sharp(xi).value.levels[LevelIdx(1)]
+    assert isinstance(risen.atoms, AffineMaps)
+    np.testing.assert_allclose(risen.atoms.rows().reshape(-1), newton, rtol=1e-6, atol=1e-9)
+    alone = Held().at(x, model, found, data, terms).sharp(xi).value.levels[LevelIdx(1)]
+    assert isinstance(alone.atoms, AffineMaps)
+    assert float(jnp.max(jnp.abs(alone.atoms.rows().reshape(-1) - newton))) > 1e-3
+
+
+# ------------------------------------------------------------------ the levels taken apart
+def test_with_one_level_the_levels_apart_are_the_paths():
+    """A level alone has nothing to be apart from: the bound is the likelihood, and a step is
+    that of the paths in the metric of the data held."""
+    model, x, data = scene(1, 4, False)
+    found = Factorized(3).found(x, model, data)
+    whole = expected(x, model, data, Whole())
+    np.testing.assert_allclose(found.bound, whole.log_likelihood, rtol=1e-9)
+    np.testing.assert_allclose(found.shares[LevelIdx(0)], whole.shares, rtol=1e-9)
+    terms, pace = PriorTerms(prior=0.7, dirichlet=1.3), Pace(caution=0.2, noise=0.0)
+    new, info = FactorizedStep(Objective(terms), Factorized(3), pace)(x, model, data, jx.key(0))
+    old, told = EMStep(Objective(terms), Held(), Whole(), pace)(x, model, data, jx.key(0))
+    np.testing.assert_allclose(leaves(new), leaves(old), rtol=1e-8, atol=1e-11)
+    np.testing.assert_allclose(info.potential, told.potential, rtol=1e-9)
+
+
+def test_the_levels_apart_bound_the_likelihood_and_every_atom_has_its_share():
+    """With more levels the bound is below the likelihood and rises with the sweeps; the
+    shares of a level sum to one, and atoms that are one have the same."""
+    model, x, data = scene(2, 3, False)
+    whole = expected(x, model, data, Whole()).log_likelihood
+    once, more = Factorized(1).found(x, model, data), Factorized(6).found(x, model, data)
+    assert bool(jnp.all(more.bound <= whole + 1e-9))
+    assert bool(jnp.all(more.bound >= once.bound - 1e-9))
+    for shares in more.shares:
+        np.testing.assert_allclose(jnp.sum(shares, axis=1), 1.0, rtol=1e-9)
+    cold = model.at(1e-4)  # a datum has one path: nothing is given up where it is found,
+    gaps = (
+        expected(x, cold, data, Whole()).log_likelihood - Factorized(6).found(x, cold, data).bound
+    )
+    assert float(jnp.mean(gaps < 1e-3)) >= 0.75  # and the sweeps may settle on another
+    together = Point(Coordinates.centred(2, 5, DIMENSION, jnp.float64))
+    same = Factorized(2).found(together, model, data)
+    for shares in same.shares:
+        np.testing.assert_allclose(shares, 0.2, rtol=1e-9)
+    np.testing.assert_allclose(
+        same.bound, expected(together, model, data, Whole()).log_likelihood, rtol=1e-9
+    )
+
+
+# ------------------------------------------------------------------ the budget of a level
+def test_a_level_over_its_budget_is_drawn_in_by_one_factor():
+    """``U_l`` is the mean square of the shifts of the level under its weights; a level over
+    one is scaled to one, its weights and a level within its budget left as they were."""
+    _, x, _ = scene(2, 4, False)
+    wide, near = x.value.levels[LevelIdx(0)], x.value.levels[LevelIdx(1)]
+    levels = (
+        Level(Shifts.of_rows(3.0 * wide.atoms.rows()), wide.logits),
+        Level(Shifts.of_rows(0.1 * near.atoms.rows()), near.logits),
+    )
+    given = Point(Coordinates(levels))
+    used = Budget().used(given.value)
+    for level, found in zip(levels, used, strict=True):
+        weights = np.exp(np.asarray(level.logits.log_weights()))
+        squares = np.sum(np.asarray(level.atoms.rows()) ** 2, axis=(1, 2))
+        np.testing.assert_allclose(found, np.sum(weights * squares), rtol=1e-12)
+    assert float(used[LevelIdx(0)]) > 1.0 > float(used[LevelIdx(1)])
+    held = Budget().held(given)
+    after = Budget().used(held.value)
+    np.testing.assert_allclose(after[LevelIdx(0)], 1.0, rtol=1e-12)
+    np.testing.assert_allclose(
+        held.value.levels[LevelIdx(0)].atoms.rows(),
+        levels[0].atoms.rows() / np.sqrt(float(used[LevelIdx(0)])),
+        rtol=1e-12,
+    )
+    np.testing.assert_array_equal(leaves(held.value.levels[LevelIdx(1)]), leaves(levels[1]))
+    np.testing.assert_array_equal(logits(held.value), logits(given.value))
+    with pytest.raises(NotImplementedError):
+        Budget().used(scene(2, 3, True)[1].value)
+
+
+def test_a_budgeted_step_is_the_step_held_to_the_budgets():
+    """The point after it is that of the step it is made with, drawn in; what it tells is
+    what that step told."""
+    model, x, data = scene(2, 4, False)
+    wide = Point(
+        Coordinates(
+            x.value.levels.map(
+                lambda level: Level(Shifts.of_rows(2.0 * level.atoms.rows()), level.logits)
+            )
+        )
+    )
+    terms, pace = PriorTerms(prior=0.01, dirichlet=1.0), Pace(caution=0.2, noise=0.0)
+    for plain in (
+        EMStep(Objective(terms), Held(), Whole(), pace),
+        FactorizedStep(Objective(terms), Factorized(3), pace),
+    ):
+        free, told = plain(wide, model, data, jx.key(0))
+        kept, info = BudgetedStep(plain)(wide, model, data, jx.key(0))
+        np.testing.assert_allclose(leaves(kept), leaves(Budget().held(free)), rtol=1e-12)
+        np.testing.assert_allclose(info.potential, told.potential, rtol=1e-12)
+        assert all(float(used) <= 1.0 + 1e-12 for used in Budget().used(kept.value))
+        assert any(float(used) > 1.0 for used in Budget().used(free.value))
+
+
+# ------------------------------------------------------------------ the paths drawn
+def often(paths: Paths, counts: tuple[int, ...]) -> NDArray[np.float64]:
+    """``(B, Π Q)``: how often each path of ``Whole`` is among those of ``paths``."""
+    index = np.zeros(paths.value.shape[:2], int)
+    for level, count in enumerate(counts):
+        index = index * count + np.asarray(paths.value[..., level])
+    listed = [np.bincount(row, minlength=int(np.prod(counts))) for row in index]
+    return np.stack(listed) / index.shape[1]
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_paths_are_drawn_as_often_as_the_whole_sum_shares_them(depth: int):
+    """With many paths drawn a path is in the list as often as its share of the whole sum,
+    and what is told of ``log p`` is that of the whole sum; with one level it is so exactly,
+    however few are drawn."""
+    model, x, data = scene(depth, 3, False)
+    whole = expected(x, model.at(0.05), data, Whole())
+    found = Drawn(20000).expected(x, model.at(0.05), data, jx.key(3))
+    np.testing.assert_allclose(often(found.paths, (3,) * depth), whole.shares, atol=0.02)
+    np.testing.assert_allclose(found.log_likelihood, whole.log_likelihood, atol=0.05)
+    np.testing.assert_allclose(jnp.sum(found.shares, axis=1), 1.0, rtol=1e-12)
+    if depth == 1:
+        few = Drawn(2).expected(x, model.at(0.05), data, jx.key(4))
+        np.testing.assert_allclose(few.log_likelihood, whole.log_likelihood, rtol=1e-9)
+
+
+def test_atoms_that_are_one_are_drawn_as_their_weights_are():
+    """Every atom of every level at the origin, with unequal weights: the heaviest paths are
+    those of the heaviest atoms alone, and the paths drawn take every atom of every level as
+    often as its weight."""
+    model, _, data = scene(2, 4, False)
+    rising = jx.asarray(np.linspace(1.0, 4.0, 4))
+    uneven = Logits(jnp.log(rising / jnp.sum(rising)))
+    still = Coordinates.centred(2, 4, DIMENSION, jnp.float64)
+    x = Point(Coordinates(still.levels.map(lambda level: Level(level.atoms, uneven))))
+    heaviest = Beam(4, 8).found(x.value, model, data)
+    assert set(np.unique(np.asarray(heaviest.value[..., 0]))) != set(range(4))
+    drawn = Drawn(400).expected(x, model, data, jx.key(5)).paths
+    for level in range(2):
+        took = np.bincount(np.asarray(drawn.value[..., level]).reshape(-1), minlength=4)
+        np.testing.assert_allclose(took / took.sum(), rising / jnp.sum(rising), atol=0.01)
+
+
+def test_a_drawn_step_is_the_step_of_the_paths_drawn():
+    """The step is that of ``EMStep`` with the E-step of the draws."""
+    model, x, data = scene(2, 4, False)
+    terms, pace = PriorTerms(prior=0.7, dirichlet=1.3), Pace(caution=0.2, noise=0.0)
+    step = EMStep(Objective(terms), Held(), Whole(), pace)
+    new, info = DrawnStep(step, Drawn(16))(x, model, data, jx.key(0))
+    found = Drawn(16).expected(x, model, data, jx.fold_key(jx.key(0), 1))
+    old, told = step.moved(x, model, found, data, jx.key(0))
+    np.testing.assert_allclose(leaves(new), leaves(old), rtol=1e-10)
+    np.testing.assert_allclose(info.potential, told.potential, rtol=1e-10)
+
+
+# ------------------------------------------------------------------ two levels open
+@pytest.mark.parametrize("depth", [2, 3])
+def test_the_sum_over_the_pairs_is_the_sum_over_every_path(depth: int):
+    """With every prefix kept the sum over the pairs of the last two levels is the whole
+    sum, and a step with it is the step of every path in the metric of the data held."""
+    model, x, data = scene(depth, 3, False)
+    cold = model.at(0.05)
+    paired = Paired(Ahead(3**depth), part=7)
+    whole = expected(x, cold, data, Whole())
+    found = paired.summed(x, cold, data)
+    np.testing.assert_allclose(found.log_likelihood, jnp.sum(whole.log_likelihood), rtol=1e-10)
+    terms, pace = PriorTerms(prior=0.7, dirichlet=1.3), Pace(caution=0.2, noise=0.0)
+    listed = EMStep(Objective(terms), Held(), Whole(), pace)
+    new, info = PairedStep(Objective(terms), paired, pace, listed)(x, cold, data, jx.key(0))
+    old, told = listed(x, cold, data, jx.key(0))
+    np.testing.assert_allclose(leaves(new), leaves(old), rtol=1e-8, atol=1e-10)
+    np.testing.assert_allclose(info.potential, told.potential, rtol=1e-10)
+    np.testing.assert_allclose(info.log_likelihood, told.log_likelihood, rtol=1e-10)
+
+
+def test_the_prefixes_kept_are_the_heaviest_and_end_with_every_atom():
+    """Every prefix kept: the paths found are every path, each once."""
+    model, x, data = scene(3, 3, False)
+    paths = np.asarray(Ahead(9).found(x.value, model.at(0.05), data[:2]).value)
+    assert paths.shape == (2, 27, 3)
+    assert len({tuple(path) for path in paths[0]}) == 27
+
+
+def test_the_levels_open_are_those_that_have_come_apart_and_the_one_after():
+    """Levels of one atom are not apart, whatever their copies; the cascade fitted ends a
+    level after the last that is, counted from the first on."""
+    model = Model.unscaled(4, Gaussian(VARIANCE), jnp.float64).at(0.01)
+    still = Coordinates.centred(4, 3, DIMENSION, jnp.float64)
+    wide = jx.asarray(np.eye(3, DIMENSION))
+
+    def having(apart: tuple[bool, ...]) -> Point[Coordinates]:
+        return Point(
+            Coordinates(
+                tuple(
+                    Level(Shifts(wide) if came else level.atoms, level.logits)
+                    for came, level in zip(apart, still.levels, strict=True)
+                )
+            )
+        )
+
+    told = {
+        (False, False, False, False): 1,
+        (True, False, False, False): 2,
+        (True, True, False, False): 3,
+        (False, True, True, True): 1,
+        (True, True, True, True): 4,
+    }
+    for apart, count in told.items():
+        assert int(Opened().count(having(apart), model)) == count
+    moved = Level(Shifts(wide * 0.0 + 5.0), still.levels.first.logits)
+    together = Point(Coordinates((moved, *tuple(still.levels)[1:])))
+    assert int(Opened().count(together, model)) == 1
+
+
+# ------------------------------------------------------------------ a fit with no scales
+def test_with_no_scales_a_path_ends_at_the_sum_of_its_atoms():
+    """Every scale one: the endpoint of a path of shifts is the sum of the shifts it takes,
+    whatever the order of the levels."""
+    _, x, _ = scene(3, 4, False)
+    model = Model.unscaled(3, Gaussian(VARIANCE), jnp.float64)
+    taken = jx.asarray([[0, 1, 2], [3, 3, 0]])
+    ends = np.asarray(model.reached(x.value, Paths(taken)).endpoint)
+    rows = [np.asarray(level.atoms.rows())[:, :, 0] for level in x.value.levels]
+    summed = sum(rows[level][np.asarray(taken[:, level])] for level in range(3))
+    np.testing.assert_allclose(ends, summed, rtol=1e-12)
+    np.testing.assert_array_equal(np.asarray(jnp.stack(tuple(model.scales))), 1.0)
+
+
+# ------------------------------------------------------------------ the level fitted at t
+def test_the_level_fitted_is_the_finest_with_its_scale_squared_above_t():
+    """Scales 1/2, 1/4, 1/8: the bands end at 1/16 and 1/64; above the first scale squared
+    and below the last the level is the first and the last."""
+    model = Model.geometric(3, Gaussian(VARIANCE), dtype=jnp.float64)
+    for t, level in [(1.0, 0), (0.25, 0), (0.1, 0), (0.0625, 1), (0.02, 1), (0.015, 2), (1e-6, 2)]:
+        assert int(Current().level(model.at(t))) == level
+
+
+def test_a_step_of_the_level_fitted_is_the_step_of_the_cascade_up_to_it():
+    """With the last level fitted the step is that of the whole cascade; with the first, that
+    of the first level alone, the others as they were; and the point is scored so."""
+    model, x, data = scene(3, 3, False)
+    terms, pace = PriorTerms(prior=0.7, dirichlet=1.3), Pace(caution=0.2, noise=0.0)
+    step = EMStep(Objective(terms), Held(), Fan(2), pace)
+    cold = model.at(1e-3)
+    new, info = CurrentStep(step)(x, cold, data, jx.key(0))
+    old, told = step(x, cold, data, jx.key(0))
+    np.testing.assert_allclose(leaves(new), leaves(old), rtol=1e-10)
+    np.testing.assert_allclose(info.potential, told.potential, rtol=1e-10)
+    np.testing.assert_allclose(leaves(info.drift), leaves(told.drift), rtol=1e-10)
+    hot = model.at(0.2)
+    first, alone = Current().upto(1, x, hot)
+    new, info = CurrentStep(step)(x, hot, data, jx.key(0))
+    old, told = step(first, alone, data, jx.key(0))
+    np.testing.assert_allclose(leaves(new.value.levels.first), leaves(old), rtol=1e-10)
+    for after, before in list(zip(new.value.levels, x.value.levels, strict=True))[1:]:
+        np.testing.assert_array_equal(leaves(after), leaves(before))
+    np.testing.assert_allclose(info.potential, told.potential, rtol=1e-10)
+    assert float(jnp.sum(jnp.abs(leaves(info.drift)))) > 0.0
+    truth = (x, model)
+    plain, banded = Evaluation(Fan(2), truth), Evaluation(Fan(2), truth, None, Current())
+    held = RealData(data)
+    np.testing.assert_allclose(banded(x, cold, held).score, plain(x, cold, held).score, rtol=1e-10)
+    np.testing.assert_allclose(
+        banded(x, hot, held).score, plain(first, alone, held).score, rtol=1e-10
+    )
+    np.testing.assert_allclose(
+        banded(x, hot, held).reference, plain(x, hot, held).score, rtol=1e-10
     )

@@ -8,3 +8,6 @@ runs/
 # the new dashboard: what the Elm compiler makes
 cascade/board/elm/elm-stuff/
 cascade/board/static/board.js
+
+# stray result files from side scripts
+/*.jsonl
