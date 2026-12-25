@@ -8,6 +8,6 @@
 cd "$(git rev-parse --show-toplevel)" || exit 1
 tools=.venv/bin
 [ -x "$tools/pyright" ] || { echo "no environment: run 'uv sync' first" >&2; exit 1; }
-"$tools/ruff" format --check cascade || exit 1
-"$tools/ruff" check cascade || exit 1
+"$tools/ruff" format --check cascade dyadic || exit 1
+"$tools/ruff" check cascade dyadic || exit 1
 "$tools/pyright" || exit 1

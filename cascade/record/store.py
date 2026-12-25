@@ -226,7 +226,11 @@ class Store:
         self._save(run_id, f"{seq:06d}", atoms)
         row = (run_id, seq, t, _finite(nll), json.dumps(alive), _finite(held), _finite(held_truth))
         with self._open() as db:
-            db.execute("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?, ?, ?)", row)
+            db.execute(
+                "INSERT OR REPLACE INTO steps (run_id, seq, t, nll, alive, eval_nll,"
+                " eval_target_nll) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                row,
+            )
 
     def finish(
         self,
