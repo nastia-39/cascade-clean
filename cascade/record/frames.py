@@ -28,11 +28,25 @@ every path, made here and sent as ``tree`` (the page composes shifts itself, whi
 for these); in the plane of the data an atom is shown at ``b + A x̄``, its move of the mean of
 the states its level reads.
 
+**The rule of fields** (``dyadic``).  An atom is the coordinates of its two fields one after
+the other, ``(a, vec b)``: those of its logit ``f(x) = a · φ(x)`` and of its move
+``v(x) = bᵀ ψ(x)``, on the features ``exp(−|x|²/2λ²) x^α / (λ^|α| √α!)`` cut at a few orders
+(``Fields``).  It is one point of that space of coordinates, drawn and matched as such in its
+level's plane.  The weight an atom is kept with is its mass ``π_j``, which is added to its
+logit as ``log π_j``; a fit kept with atoms that weigh the same has none.  The tree and the
+endpoints are made here as for the affine rule: a state ``x`` read by a level goes to
+``x + s v_j(x)`` with the weight ``softmax_j f_j(x)``.  In the plane of the data an atom is
+shown at its move of the mean of the states its level reads.  No gauge is taken: the
+coordinates are the atom.
+
 Nothing here uses JAX.
 """
 
 from __future__ import annotations
 
+import itertools
+import math
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,7 +55,7 @@ import numpy as np
 
 from .store import Store
 
-__all__ = ["Frames", "Law", "Plane", "Tree"]
+__all__ = ["Fields", "Frames", "Law", "Plane", "Tree"]
 
 type Level = tuple[np.ndarray, np.ndarray]
 """``(weights, atoms)`` of a level."""
@@ -174,8 +188,72 @@ class Plane:
 
 
 @dataclass(frozen=True)
+class Fields:
+    """The features the fields of a run are sums of, and an atom read as its two fields."""
+
+    length: float
+    """``λ``."""
+    d: int
+    orders: int
+    """The degrees the moves are cut at."""
+    logit_orders: int
+    """The degrees the logits are cut at."""
+
+    @classmethod
+    def read(cls, path: Path, d: int) -> Fields:
+        """Those of the scene kept at ``path``, in ``d`` dimensions."""
+        with np.load(path) as held:
+            return cls(float(held["length"]), d, int(held["orders"]), int(held["logit_orders"]))
+
+    def count(self, orders: int) -> int:
+        """The features of ``orders`` orders."""
+        return sum(math.comb(self.d + degree - 1, degree) for degree in range(orders))
+
+    def features(self, states: np.ndarray, orders: int) -> np.ndarray:
+        """``(n, F)``: every feature of ``orders`` orders at every one of ``states``
+        ``(n, d)``, in the order ``dyadic.model.basis`` has them: by degree, and within a
+        degree by the variables a monomial is the product of."""
+        scaled = np.asarray(states, float) / self.length
+        terms: list[np.ndarray] = []
+        for degree in range(orders):
+            every = list(itertools.combinations_with_replacement(range(self.d), degree))
+            factors = np.asarray(every, int).reshape(len(every), degree)
+            weights = np.asarray(
+                [
+                    1.0 / math.sqrt(math.prod(math.factorial(n) for n in Counter(one).values()))
+                    for one in every
+                ]
+            )
+            terms.append(np.prod(scaled[:, factors], axis=-1) * weights)
+        envelope = np.exp(-0.5 * np.sum(scaled**2, axis=-1, keepdims=True))
+        return envelope * np.concatenate(terms, axis=-1)
+
+    def split(self, atoms: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """``(a, b)`` of atoms kept as ``(a, vec b)``: ``(R, G)`` and ``(R, F, d)``."""
+        atoms = np.asarray(atoms, float)
+        wide = self.count(self.logit_orders)
+        return atoms[:, :wide], atoms[:, wide:].reshape(len(atoms), -1, self.d)
+
+    def read_at(
+        self, atoms: np.ndarray, states: np.ndarray, masses: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """What the atoms ``atoms`` are at the states ``states``: the weight of every atom
+        ``(R, n)``, ``softmax_j (log π_j + f_j(x))`` with ``π = masses`` (one mass where none
+        is given), and its move ``(R, n, d)``."""
+        logits, moves = self.split(atoms)
+        raw = logits @ self.features(states, self.logit_orders).T
+        if masses is not None:
+            raw = raw + np.log(np.asarray(masses, float))[:, None]
+        raw = raw - raw.max(axis=0, keepdims=True)
+        share = np.exp(raw)
+        return share / share.sum(axis=0, keepdims=True), np.einsum(
+            "rfd,nf->rnd", moves, self.features(states, self.orders)
+        )
+
+
+@dataclass(frozen=True)
 class Tree:
-    """The prefixes of a law of affine rules, level by level."""
+    """The prefixes of a law of affine rules or of fields, level by level."""
 
     levels: list[dict[str, np.ndarray]]
     """Per level: ``x`` the states after it ``(n, d)``, ``w`` the weights of their paths,
@@ -191,19 +269,32 @@ class Tree:
         return atoms[..., :d], atoms[..., d:].reshape(*atoms.shape[:-1], d, d)
 
     @classmethod
-    def of(cls, levels: list[Level], scales: list[float], start: np.ndarray, nodes: int) -> Tree:
-        """The tree of ``levels`` from ``start``, at most ``nodes`` prefixes a level."""
+    def of(
+        cls,
+        levels: list[Level],
+        scales: list[float],
+        start: np.ndarray,
+        nodes: int,
+        fields: Fields | None = None,
+    ) -> Tree:
+        """The tree of ``levels`` from ``start``, at most ``nodes`` prefixes a level: of
+        affine rules, or with ``fields`` of atoms that are fields."""
         d = start.shape[0]
         states, weights = start[None, :], np.ones(1)
         out: list[dict[str, np.ndarray]] = []
         for level, (w, atoms) in enumerate(levels):
             alive = np.flatnonzero(w > 0.0)
-            share = w[alive] / np.sum(w[alive]) if alive.size else w[alive]
-            b, turn = cls.split(atoms[alive], d)
-            moved = states[None] + scales[level] * (
-                b[:, None, :] + states @ np.swapaxes(turn, 1, 2)
-            )
-            weight = share[:, None] * weights[None, :]
+            if fields is not None:
+                share, move = fields.read_at(atoms[alive], states, w[alive])
+                moved = states[None] + scales[level] * move
+                weight = share * weights[None, :]
+            else:
+                even = w[alive] / np.sum(w[alive]) if alive.size else w[alive]
+                b, turn = cls.split(atoms[alive], d)
+                moved = states[None] + scales[level] * (
+                    b[:, None, :] + states @ np.swapaxes(turn, 1, 2)
+                )
+                weight = even[:, None] * weights[None, :]
             above = np.broadcast_to(np.arange(len(states))[None, :], weight.shape)
             slot = np.broadcast_to(alive[:, None], weight.shape)
             order = np.argsort(-weight.reshape(-1), kind="stable")[:nodes]
@@ -230,6 +321,15 @@ class Tree:
             b, turn = self.split(atoms, d)
             out.append((w, b + turn @ mean))
         return Law.fixed(out, scales)
+
+    def moves(self, levels: list[Level], fields: Fields) -> list[Level]:
+        """Per level ``(weights, v_j(x̄))`` of atoms that are fields: the move of every atom
+        at ``x̄``, the weighted mean of the input states of the level."""
+        out: list[Level] = []
+        for (w, atoms), level in zip(levels, self.levels, strict=True):
+            mean = (level["inc_w"] / np.sum(level["inc_w"])) @ level["inc"]
+            out.append((w, fields.read_at(atoms, mean[None, :])[1][:, 0, :]))
+        return out
 
     def shown(self, basis: np.ndarray, scales: list[float]) -> dict[str, Any]:
         """The page's ``tree``: ``start`` in the plane of the data, and per level ``xy`` the
@@ -280,10 +380,17 @@ class Frames:
         d = data.shape[-1]
         truth: dict[str, Any] = {"data": data, "scales": scales, "group": group, "d": d}
         truth["basis"] = Plane.principal(data if len(data) >= 2 else np.zeros((1, d)))
+        nodes = max(1, min(TREE_NODES, len(data)))
         if group == "affine":
             start = np.zeros(d)  # CLAUDE.md §1: x_0 is the origin
-            tree = Tree.of(levels, scales, start, max(1, min(TREE_NODES, len(data))))
+            tree = Tree.of(levels, scales, start, nodes)
             truth |= {"levels": levels, "tree": tree, "means": tree.means(levels, scales)}
+            truth["planes"] = [Plane.of(w, atoms) for w, atoms in levels]
+        elif group == "fields":
+            fields = Fields.read(path, d)
+            tree = Tree.of(levels, scales, np.zeros(d), nodes, fields)
+            truth |= {"levels": levels, "tree": tree, "fields": fields}
+            truth["means"] = tree.moves(levels, fields)
             truth["planes"] = [Plane.of(w, atoms) for w, atoms in levels]
         else:
             truth["levels"] = Law.fixed(levels, scales)
@@ -308,7 +415,7 @@ class Frames:
             "group": truth["group"],
             "levels": self._fitted(run_id, truth),
         }
-        if truth["group"] == "affine":
+        if truth["group"] in ("affine", "fields"):
             out["truth"] = self._affine(truth["levels"], truth["means"], truth, True)
             out["tree"] = truth["tree"].shown(basis, truth["scales"])
         else:
@@ -321,7 +428,7 @@ class Frames:
                 }
                 for (w, atoms), plane in zip(truth["levels"], planes, strict=True)
             ]
-        if d > 2 or truth["group"] == "affine":  # sent in the plane of the data
+        if d > 2 or truth["group"] in ("affine", "fields"):  # sent in the plane of the data
             return {
                 **out,
                 "data": (truth["data"] @ basis).tolist(),
@@ -374,10 +481,11 @@ class Frames:
         """The levels of a fit as a frame carries them, with their tree under the affine
         rule."""
         scales, basis, planes = truth["scales"], truth["basis"], truth["planes"]
-        if truth["group"] == "affine":
+        if truth["group"] in ("affine", "fields"):
             nodes = max(1, min(TREE_NODES, len(truth["data"])))
-            tree = Tree.of(levels, scales, np.zeros(truth["d"]), nodes)
-            means = tree.means(levels, scales)
+            fields: Fields | None = truth.get("fields")
+            tree = Tree.of(levels, scales, np.zeros(truth["d"]), nodes, fields)
+            means = tree.means(levels, scales) if fields is None else tree.moves(levels, fields)
             return {
                 "levels": self._affine(levels, means, truth, False),
                 "tree": tree.shown(basis, scales),
@@ -398,9 +506,10 @@ class Frames:
     def _affine(
         levels: list[Level], means: list[Level], truth: dict[str, Any], measured: bool
     ) -> list[dict[str, Any]]:
-        """The levels of a law of affine rules as the page takes them: ``a`` the mean move
-        of every atom in the plane of the data, and the atom as one point ``(b, vec A)``
-        matched to the truth's in its level's plane."""
+        """The levels of a law of affine rules or of fields as the page takes them: ``a``
+        the mean move of every atom in the plane of the data, and the atom as one point of
+        its coordinates, ``(b, vec A)`` or ``(a, vec b)``, matched to the truth's in its
+        level's plane."""
         planes: list[Plane] = truth["planes"]
         out: list[dict[str, Any]] = []
         for level, ((w, atoms), (_, mean)) in enumerate(zip(levels, means, strict=True)):

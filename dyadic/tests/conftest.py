@@ -1,4 +1,4 @@
-"""What the checks share: a small scene, and a fit of it put together as a run is."""
+"""What the checks share: a small scene, and its shares written out."""
 
 from __future__ import annotations
 
@@ -9,12 +9,13 @@ import pytest
 from scipy.special import logsumexp
 
 from dyadic.data import Batches
-from dyadic.em.expectation import Direct
-from dyadic.em.moments import Moments
-from dyadic.em.objective import Objective
+from dyadic.em.blocks import Blocks
+from dyadic.em.paths import Chosen, PathMoments
 from dyadic.em.step import Step
+from dyadic.model.basis import Basis
+from dyadic.model.cascade import Cascade
+from dyadic.model.level import Level
 from dyadic.model.particles import Particles
-from dyadic.model.prior import Prior
 from dyadic.numbers import real
 from dyadic.scene.target import Scene
 
@@ -25,16 +26,30 @@ def scene() -> Scene:
     return Scene.drawn(jax.random.key(3), 5, 4, 400, 300, 0.3)
 
 
-def step_of(
-    scene: Scene, pace: float, gamma: float = 1.0, a: float = 1.0, batch: int = 1 << 20
-) -> Step[Particles, Moments]:
-    """A step on the data of ``scene`` under the kernel of its truth."""
-    kernel = scene.target.kernel
-    return Step(
-        Direct(Batches.cut(scene.data, batch), kernel),
-        Objective(kernel, Prior.of(gamma, a)),
-        real(pace),
-    )
+BASIS = Basis.of(4.0, 4, 2)
+"""The features of the small scenes: two orders in 4 dimensions, ``λ = 2 √D``."""
+FIELD = Basis.of(4.0, 4, 2, 1)
+"""Those of the logits: the same without the degree 0, which is the mass of an atom."""
+
+
+@pytest.fixture(scope="session")
+def single() -> Scene:
+    """A truth of one level from the prior, 5 atoms in 4 dimensions under the noise 0.3,
+    with 400 data and 300 held out."""
+    return Scene.drawn(jax.random.key(3), 5, 4, 400, 300, 0.3, 1, FIELD, BASIS)
+
+
+def begun(count: int = 9, seed: int = 0) -> Cascade:
+    """A cascade of one level of ``count`` atoms at a draw of the prior."""
+    level = Level.drawn(jax.random.key(seed), count, FIELD, BASIS)
+    return Cascade.none(FIELD, BASIS).opened(level)
+
+
+def step_on(scene: Scene, pace: float, batch: int = 1 << 20) -> Step[Cascade, PathMoments]:
+    """A step of a cascade of one level on the data of ``scene`` under the kernel of its
+    truth."""
+    seen = Chosen(Batches.cut(scene.data, batch), (scene.target.kernel,), 100)
+    return Step(seen, Blocks(), real(pace))
 
 
 def log_shares(scene: Scene, at: Particles, variance: float) -> npt.NDArray[np.float64]:

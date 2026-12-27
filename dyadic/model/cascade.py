@@ -1,69 +1,118 @@
-"""The point of a fit of several levels: a cascade from the origin.
+"""The point of a fit: a cascade from the origin (Definition 3 of the paper).
 
-    level 0        shifts ``x_j``, weights ``w_j``     the state after it is ``x_j``
-    level l ≥ 1    maps ``A_k``, weights ``v_k``       it reads the state ``x`` and gives
-                                                       ``x + s_l A_k x``, ``s_l = 2⁻ˡ``
+    level i = 0 … L − 1    ``R`` atoms, each a mass, the field of its logit and the field
+                           of its move (``dyadic.model.level``); it reads a state ``x``, takes the
+                           atom ``j`` with the weight ``w_j(x)`` and gives
+                           ``x + s_i v_j(x)``, ``s_i = 2⁻ⁱ``
 
-A path takes one atom of every level, independently.  The state the level ``l`` reads is its
-input state; the state after the last level is the endpoint of the path, and the weight of
-the path is the product of the weights of its atoms.  The law of the endpoints, seen through
-the kernel, is what the data are fitted by:
+A path takes one atom of every level from ``x_0 = 0``.  The state the level ``i`` reads on it
+is its input state ``x_i``, and the atom is taken by the weights there: the weight of the path
+is ``Π_i w_{j_i}(x_i)``, and the state after the last level, ``x_L``, is its endpoint.  The
+law of the endpoints, seen through the kernel, is what the data are fitted by:
 
     q(y) = Σ_paths w_path N(y; e_path, t I).
 
-The scale of a level is not fitted.  A cascade of no maps is a fit of one level.
+The scale of a level is not fitted.  A cascade of no level is the origin alone.
+
+The level 0 reads the origin and no other state, where every feature but that of the degree
+0 is nothing: its atoms are shifts ``b_j`` of the weights ``π_j``, ``b_j`` the coefficients
+of that feature of the moves, and its other coefficients are read by nothing.
 """
 
 from __future__ import annotations
 
 import equinox as eqx
-from jaxtyping import Array, Float
+import jax
+import jax.numpy as jnp
+from jaxtyping import Array, Float, PRNGKeyArray
 
-from dyadic.model.maps import Maps
+from dyadic.model.basis import Basis
+from dyadic.model.level import Level
 from dyadic.model.particles import Particles
-from dyadic.numbers import product
+from dyadic.numbers import zeros
 
 __all__ = ["Cascade", "scale"]
 
 
 def scale(level: int) -> float:
-    """``s_l = 2⁻ˡ``: the scale of the level ``level``."""
+    """``s_i = 2⁻ⁱ``: the scale of the level ``level``."""
     return 0.5**level
 
 
 class Cascade(eqx.Module):
     """The levels of the top of this file."""
 
-    shifts: Particles
-    """The level 0."""
-    maps: tuple[Maps, ...] = ()
-    """The levels after it: the level ``l`` at the place ``l − 1``."""
+    levels: tuple[Level, ...]
+    """The level ``i`` at the place ``i``."""
+    of_logits: Basis
+    """The features the logits of every level are sums of."""
+    of_moves: Basis
+    """Those of the moves."""
+
+    @classmethod
+    def none(cls, of_logits: Basis, of_moves: Basis) -> Cascade:
+        """The cascade of no level, on the features ``of_logits`` and ``of_moves``."""
+        return cls((), of_logits, of_moves)
 
     @property
     def depth(self) -> int:
-        """The levels of maps: the last level is the level ``depth``."""
-        return len(self.maps)
+        """``L``: the levels; the last is the level ``depth − 1``."""
+        return len(self.levels)
 
-    def opened(self, maps: Maps) -> Cascade:
-        """This cascade with one level more, of the maps ``maps``."""
-        return Cascade(self.shifts, (*self.maps, maps))
+    @property
+    def dimension(self) -> int:
+        """``D``."""
+        return self.of_moves.dimension
+
+    def opened(self, level: Level) -> Cascade:
+        """This cascade with one level more, of the atoms ``level``."""
+        return Cascade((*self.levels, level), self.of_logits, self.of_moves)
+
+    def read(
+        self, level: int, states: Float[Array, "*S D"]
+    ) -> tuple[Float[Array, "*S R"], Float[Array, "*S R D"]]:
+        """What the level ``level`` makes of ``states`` read as its input states: for every
+        atom ``log w_j(x)`` and the state after it, ``x + s v_j(x)``."""
+        atoms = self.levels[level]
+        logs = atoms.log_weights(self.of_logits.features(states))
+        moves = atoms.displacements(self.of_moves.features(states))
+        return logs, states[..., None, :] + scale(level) * moves
 
     @property
     def endpoints(self) -> Particles:
         """The endpoints of all the paths with the weights of the paths; the path
-        ``(j, k_1, …, k_L)`` at the place ``((j R_1 + k_1) R_2 + k_2) …``.  As many as the
-        product of the atoms of the levels: for cascades small enough to be written out."""
-        places, logs = self.shifts.positions, self.shifts.log_weights
-        for level, maps in enumerate(self.maps, start=1):
-            moves = scale(level) * product("kab,pb->pka", maps.matrices, places)
-            places = (places[:, None, :] + moves).reshape(-1, places.shape[-1])
-            logs = (logs[:, None] + maps.log_weights[None, :]).reshape(-1)
+        ``(j_0, …, j_{L−1})`` at the place ``((j_0 R_1 + j_1) R_2 + j_2) …``.  As many as
+        the product of the atoms of the levels: for cascades small enough to be written
+        out."""
+        places, logs = zeros(1, self.dimension), zeros(1)
+        for level in range(self.depth):
+            taken, after = self.read(level, places)
+            places = after.reshape(-1, self.dimension)
+            logs = (logs[:, None] + taken).reshape(-1)
         return Particles(places, logs)
+
+    def drawn(self, key: PRNGKeyArray, count: int) -> Float[Array, "N D"]:
+        """The endpoints of ``count`` paths, each drawn a level at a time from the origin:
+        the atom of a level by the weights at the state the path has reached."""
+        states = zeros(count, self.dimension)
+        for level in range(self.depth):
+            taken, after = self.read(level, states)
+            atom = jax.random.categorical(jax.random.fold_in(key, level), taken, axis=-1)
+            states = jnp.take_along_axis(after, atom[:, None, None], axis=1)[:, 0, :]
+        return states
+
+    @property
+    def energy(self) -> Float[Array, ""]:
+        """``½ Σ_j |θ_j|²`` of every level, summed (``Level.energy``)."""
+        total = zeros()
+        for level in self.levels:
+            total = total + level.energy
+        return total
 
     def toward(self, to: Cascade, part: float | Float[Array, ""]) -> Cascade:
         """The cascade the part ``part``, from 0 to 1, of the way from this one to ``to``
-        along the straight line in the coordinates of every atom."""
-        maps = tuple(
-            here.toward(there, part) for here, there in zip(self.maps, to.maps, strict=True)
+        along the straight line in the coefficients of every atom."""
+        levels = tuple(
+            here.toward(there, part) for here, there in zip(self.levels, to.levels, strict=True)
         )
-        return Cascade(self.shifts.toward(to.shifts, part), maps)
+        return Cascade(levels, self.of_logits, self.of_moves)

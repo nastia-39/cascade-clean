@@ -1,348 +1,245 @@
-"""A cascade of several levels: its lengths, its E-step through prefixes, the block of every
-atom, how its paths are judged, and a run of three levels from its command line."""
+"""A cascade from the origin (``dyadic.model.cascade``): what a level makes of a state, the
+endpoints of its paths, the paths drawn, and a truth drawn from the prior; and the lengths of
+the data."""
 
 from __future__ import annotations
 
-import json
+import itertools
 import math
-import sys
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import numpy.typing as npt
 import pytest
 from jaxtyping import Array, Float
+from scipy.special import logsumexp
 
-from cascade.record.frames import Frames, Law, Tree
-from cascade.record.store import Store
-from dyadic.__main__ import main
-from dyadic.data import Batches
-from dyadic.em.blocks import Blocks
-from dyadic.em.expectation import Direct
-from dyadic.em.paths import Chosen, PathMoments
-from dyadic.em.step import Step
-from dyadic.given import Given
+from dyadic.em.step import Point
+from dyadic.model.basis import Basis
+from dyadic.model.below import Below, kept, same
 from dyadic.model.cascade import Cascade, scale
-from dyadic.model.kernel import Gaussian
-from dyadic.model.lengths import Lengths
-from dyadic.model.maps import Maps
-from dyadic.model.particles import Particles
-from dyadic.model.prior import Prior
-from dyadic.numbers import identity, product, real, reals, zeros
-from dyadic.record import Lines, Row, Stored
-from dyadic.scene.score import Arrived, Score
-from dyadic.scene.start import plenty
+from dyadic.model.level import Level
+from dyadic.numbers import zeros
 from dyadic.scene.target import Scene
-from dyadic.settings import Settings
+from dyadic.settings import plenty
 
-BUDGET = 1e9
 WIDE = 3
-KERNELS = (Gaussian.of(0.5), Gaussian.of(0.2), Gaussian.of(0.09))
-GAMMA, LAMBDA, A = 1.3, 3.0, 1.7
+LENGTH = math.sqrt(3.0)
+ATOMS = (3, 2, 4)
+
+type Doubles = npt.NDArray[np.float64]
+
+
+def double(values: Float[Array, ...]) -> Doubles:
+    """``values`` in double precision."""
+    return np.asarray(values, np.float64)
+
+
+def affine(state: Doubles, length: float) -> Doubles:
+    """The features of two orders at ``state``, written out: ``e(x) (1, x/λ)``."""
+    envelope = math.exp(-float(state @ state) / (2.0 * length**2))
+    return envelope * np.concatenate([np.ones(1), state / length])
+
+
+def made(point: Cascade, level: int, state: Doubles) -> tuple[Doubles, Doubles]:
+    """What the level ``level`` of ``point``, on two orders, makes of ``state``, written
+    out in double precision: ``log w_j`` and the state after every atom."""
+    atoms, features = point.levels[level], affine(state, float(point.of_moves.length))
+    masses = double(atoms.log_masses)
+    fields = masses + double(atoms.logits) @ features[1:]
+    moves = np.tensordot(double(atoms.moves), features, axes=(1, 0))
+    return fields - logsumexp(fields), state + 0.5**level * moves
+
+
+def written(point: Cascade) -> tuple[Doubles, Doubles]:
+    """The endpoint and ``log w`` of every path of ``point``, a path at a time, in the
+    order of ``Cascade.endpoints``."""
+    ends: list[Doubles] = []
+    logs: list[float] = []
+    for path in itertools.product(*(range(level.count) for level in point.levels)):
+        state, log = np.zeros(point.dimension), 0.0
+        for level, atom in enumerate(path):
+            taken, after = made(point, level, state)
+            state, log = after[atom], log + float(taken[atom])
+        ends.append(state)
+        logs.append(log)
+    return np.stack(ends), np.asarray(logs)
+
+
+def of_levels(basis: Basis, seed: int = 0) -> Cascade:
+    """A cascade of three levels with moves on ``basis`` and logits on the same without
+    the degree 0, of 3, 2 and 4 atoms that do not weigh the same: 24 paths."""
+    of_logits = Basis.of(float(basis.length), basis.dimension, basis.orders, 1)
+    cascade = Cascade.none(of_logits, basis)
+    for place, count in enumerate(ATOMS):
+        key = jax.random.fold_in(jax.random.key(seed), place)
+        level = Level.drawn(key, count, of_logits, basis)
+        masses = jax.random.normal(jax.random.fold_in(key, 1), (count,), jnp.float32)
+        cascade = cascade.opened(Level(level.logits, level.moves, masses))
+    return cascade
 
 
 @pytest.fixture(scope="module")
-def deep() -> Scene:
-    """A truth of three levels, 4 atoms in each, in 3 dimensions: 64 endpoints."""
-    return Scene.drawn(jax.random.key(1), 4, WIDE, 300, 200, 0.3, 3)
+def point() -> Cascade:
+    """A cascade of three levels in 3 dimensions, logits and moves on two orders."""
+    return of_levels(Basis.of(LENGTH, WIDE, 2))
 
 
-@pytest.fixture(scope="module")
-def point(deep: Scene) -> Cascade:
-    """A cascade near the truth of ``deep``: 5 shifts, 3 maps and 4 maps, of uneven weights."""
-    truth, keys = deep.target.levels, jax.random.split(jax.random.key(5), 4)
-    assert truth is not None
-    near = truth.shifts.positions[:1] + 0.3 * jax.random.normal(keys[0], (1, WIDE), jnp.float32)
-    shifts = jnp.concatenate([truth.shifts.positions, near])
-    first = (
-        truth.maps[0].matrices + 0.2 * jax.random.normal(keys[1], (4, WIDE, WIDE), jnp.float32)
-    )[:3]
-    second = truth.maps[1].matrices + 0.2 * jax.random.normal(keys[2], (4, WIDE, WIDE), jnp.float32)
-    weights = jax.random.dirichlet(keys[3], zeros(5) + 3.0).astype(jnp.float32)
-    return Cascade(
-        Particles.weighing(shifts, weights),
-        (
-            Maps(first, jnp.log(reals(0.5, 0.2, 0.3))),
-            Maps(second, jnp.log(reals(0.3, 0.2, 0.4, 0.1))),
-        ),
-    )
+def test_what_lies_below_a_level() -> None:
+    """With every order kept and atoms without number a move of the level ``j`` is ``4⁻ʲ`` a
+    coordinate and what lies below the level ``i`` is ``Σ_{j > i} 4⁻ʲ``; a cut keeps less of
+    a move away from the origin, and of ``K`` atoms the part ``1 − p`` is spread."""
+    assert kept(1, 0.0) == 1.0 and kept(2, 1.0) == pytest.approx(2.0 / math.e)
+    assert kept(40, 3.0) == pytest.approx(1.0)
+    assert same(1, 1.0) == 1.0 and same(20, 0.0) == pytest.approx(1.0 / 20.0)
+    assert same(20, 1.0) == pytest.approx(0.11, abs=0.005)
+    full = Below.of(3, 8, 2.0 * 8.0**0.5, 40, 40, 20)
+    assert full.moves == pytest.approx([1.0, 0.25, 0.0625])
+    # the field of a logit is nothing at the origin: of the variance 1 − e^{−μ} at a state
+    squares = [sum(4.0**-k for k in range(level)) for level in range(40)]
+    left = [
+        4.0**-level * (1.0 - same(20, 1.0 - math.exp(-square / 4.0)))
+        for level, square in enumerate(squares)
+    ]
+    assert full.spreads[0] == pytest.approx(sum(left[1:]))
+    assert full.spreads[2] == pytest.approx(sum(left[3:]))
+    assert full.spreads[0] < (1.0 - 1.0 / 20.0) / 3.0
+    cut = Below.of(3, 8, 2.0 * 8.0**0.5, 2, 2, 20)
+    assert cut.moves[0] == 1.0 and cut.moves[1] == pytest.approx(0.25 * kept(2, 0.25))
+    assert 0.8 * full.spreads[0] < cut.spreads[0] < full.spreads[0]
+    assert plenty(20) == 600 and plenty(100) == 4606
 
 
-def every(deep: Scene, prefixes: int = 100) -> Chosen:
-    """The E-step on the data of ``deep``, through every prefix unless fewer are asked."""
-    return Chosen(Batches.cut(deep.data, 128), KERNELS, prefixes)
+def test_a_cascade_of_no_level_is_the_origin() -> None:
+    basis = Basis.of(1.0, WIDE, 2)
+    none = Cascade.none(basis, basis)
+    assert none.depth == 0 and none.dimension == WIDE and float(none.energy) == 0.0
+    ends = none.endpoints
+    assert ends.count == 1 and float(ends.weights[0]) == 1.0
+    np.testing.assert_array_equal(np.asarray(ends.positions), np.zeros((1, WIDE), np.float32))
+    paths = none.drawn(jax.random.key(0), 5)
+    np.testing.assert_array_equal(np.asarray(paths), np.zeros((5, WIDE), np.float32))
 
 
-def aim() -> Blocks:
-    return Blocks(KERNELS[-1], Prior.of(GAMMA, A), Prior.of(LAMBDA, A))
+def test_a_level_is_opened_after_the_others(point: Cascade) -> None:
+    more = point.opened(Level.drawn(jax.random.key(9), 5, point.of_logits, point.of_moves))
+    assert point.depth == 3 and more.depth == 4 and more.levels[3].count == 5
+    assert all(here is there for here, there in zip(point.levels, more.levels, strict=False))
+    assert more.endpoints.count == 24 * 5
+    assert [scale(level) for level in (0, 1, 2)] == [1.0, 0.5, 0.25]
 
 
-def test_the_lengths_of_the_data() -> None:
-    data = jnp.stack([reals(3.0, 0.0), reals(-3.0, 0.0), reals(0.0, 4.0), reals(0.0, -4.0)])
-    lengths = Lengths.of(data, 20, 1.0 / 3.0)
-    assert lengths.square == pytest.approx(12.5) and lengths.dimension == 2
-    assert lengths.variance(0) == pytest.approx(12.5 / (6.0 * math.log(20.0)))
-    assert lengths.variance(2) == pytest.approx(lengths.variance(0) / 16.0)
-    assert lengths.spread == pytest.approx(2.5) and lengths.of_shifts == pytest.approx(0.16)
-    assert lengths.of_maps == 2.0 and plenty(20) == 600 and plenty(100) == 4606
+def test_what_a_level_makes_of_a_state(point: Cascade) -> None:
+    states = jax.random.normal(jax.random.key(4), (6, WIDE), jnp.float32)
+    for level, count in enumerate(ATOMS):
+        logs, after = point.read(level, states)
+        assert logs.shape == (6, count) and after.shape == (6, count, WIDE)
+        for place in range(6):
+            taken, moved = made(point, level, double(states[place]))
+            np.testing.assert_allclose(logs[place], taken, atol=1e-5)
+            np.testing.assert_allclose(after[place], moved, atol=1e-5)
+    several = point.read(1, states.reshape(2, 3, WIDE))
+    assert several[0].shape == (2, 3, 2) and several[1].shape == (2, 3, 2, WIDE)
 
 
-def test_a_truth_of_three_levels(deep: Scene) -> None:
-    truth = deep.target.levels
-    assert truth is not None and truth.depth == 2 and deep.target.particles.count == 64
-    shift, first, second = (
-        truth.shifts.positions[2],
-        truth.maps[0].matrices[1],
-        truth.maps[1].matrices[3],
-    )
-    state = shift + scale(1) * first @ shift
-    end = state + scale(2) * second @ state
-    np.testing.assert_allclose(deep.target.particles.positions[(2 * 4 + 1) * 4 + 3], end, atol=1e-5)
-    np.testing.assert_allclose(deep.target.particles.weights, 1.0 / 64.0, rtol=1e-5)
+def test_the_endpoints_are_those_of_every_path(point: Cascade) -> None:
+    ends = point.endpoints
+    places, logs = written(point)
+    assert ends.count == 24 and ends.positions.dtype == jnp.float32
+    np.testing.assert_allclose(ends.positions, places, atol=1e-5)
+    np.testing.assert_allclose(ends.log_weights, logs, atol=1e-5)
+    np.testing.assert_allclose(float(jnp.sum(ends.weights)), 1.0, rtol=1e-5)
+    # the weights of a level differ from state to state: no path weighs as a product of
+    # weights of its atoms alone
+    second = point.read(1, point.read(0, zeros(1, WIDE))[1][0])[0]
+    assert float(jnp.max(jnp.abs(second - second[0]))) > 0.05
+
+
+def test_the_level_0_reads_the_origin_alone() -> None:
+    basis, field = Basis.of(LENGTH, WIDE, 2), Basis.of(LENGTH, WIDE, 2, 1)
+    even = Level.drawn(jax.random.key(2), 5, field, basis)
+    masses = jax.random.normal(jax.random.key(3), (5,), jnp.float32)
+    level = Level(even.logits, even.moves, masses)
+    ends = Cascade.none(field, basis).opened(level).endpoints
+    np.testing.assert_allclose(ends.positions, level.moves[:, 0, :], rtol=1e-6)
+    first = double(masses)
+    np.testing.assert_allclose(ends.log_weights, first - logsumexp(first), atol=1e-5)
+    # the field of its logit and the coefficients of its other features are read by nothing
+    other = Level(level.logits + 3.0, level.moves.at[:, 1:, :].add(-2.0), masses)
+    again = Cascade.none(field, basis).opened(other).endpoints
+    np.testing.assert_allclose(again.positions, ends.positions, rtol=1e-6)
+    np.testing.assert_allclose(again.log_weights, ends.log_weights, atol=1e-6)
+
+
+def test_one_order_under_a_long_length_is_a_cascade_of_shifts() -> None:
+    """Where the envelope is 1 a field of one order is a constant: the endpoint of a path
+    is ``Σ_i 2⁻ⁱ b_{j_i}``, and its weight the product of the weights of its atoms."""
+    point = of_levels(Basis.of(1e4, WIDE, 1), seed=3)
+    places: list[Doubles] = []
+    logs: list[float] = []
+    for path in itertools.product(*(range(count) for count in ATOMS)):
+        steps = [0.5**i * double(point.levels[i].moves)[j, 0] for i, j in enumerate(path)]
+        fields = [double(level.masses) for level in point.levels]
+        places.append(np.sum(steps, axis=0))
+        logs.append(sum(float(f[j] - logsumexp(f)) for f, j in zip(fields, path, strict=True)))
+    ends = point.endpoints
+    np.testing.assert_allclose(ends.positions, np.stack(places), atol=1e-5)
+    np.testing.assert_allclose(ends.log_weights, np.asarray(logs), atol=1e-5)
+
+
+def test_paths_are_drawn_as_the_endpoints_weigh(point: Cascade) -> None:
+    count = 40000
+    paths = point.drawn(jax.random.key(6), count)
+    assert paths.shape == (count, WIDE) and paths.dtype == jnp.float32
+    ends = point.endpoints
+    apart = jnp.sum((paths[:, None, :] - ends.positions[None, :, :]) ** 2, axis=-1)
+    assert float(jnp.max(jnp.min(apart, axis=1))) < 1e-8
+    nearest = np.asarray(jnp.argmin(apart, axis=1))
+    shares = np.bincount(nearest, minlength=ends.count) / count
+    weights = double(ends.weights)
+    assert np.all(np.abs(shares - weights) < 5.0 * np.sqrt(weights / count) + 1e-4)
+    again = point.drawn(jax.random.key(6), count)
+    np.testing.assert_array_equal(np.asarray(again), np.asarray(paths))
+
+
+def test_the_way_from_a_cascade_toward_another(point: Cascade) -> None:
+    other = of_levels(point.of_moves, seed=7)
+    at: Point = point
+    assert isinstance(at.toward(other, 0.5), Cascade)
+    half = point.toward(other, 0.5)
+    assert half.depth == 3 and half.of_moves is point.of_moves
+    for here, there, between in zip(point.levels, other.levels, half.levels, strict=True):
+        np.testing.assert_allclose(between.moves, 0.5 * (here.moves + there.moves), atol=1e-6)
+        np.testing.assert_allclose(between.logits, 0.5 * (here.logits + there.logits), atol=1e-6)
+        masses = double(here.log_masses) * 0.5 + double(there.log_masses) * 0.5
+        np.testing.assert_allclose(between.log_masses, masses - logsumexp(masses), atol=1e-5)
+    energy = sum(float(level.energy) for level in point.levels)
+    assert float(point.energy) == pytest.approx(energy, rel=1e-6)
+    with pytest.raises(ValueError):
+        point.toward(Cascade(other.levels[:2], other.of_logits, other.of_moves), 0.5)
+
+
+def test_a_truth_of_three_levels_is_a_cascade_from_the_prior() -> None:
+    basis, sigma = Basis.of(LENGTH, WIDE, 2), 0.02
+    deep = Scene.drawn(jax.random.key(1), 3, WIDE, 500, 200, sigma, 3, basis, basis)
+    truth, ends = deep.target.levels, deep.target.particles
+    assert truth is not None and truth.depth == 3
+    assert [level.count for level in truth.levels] == [3, 3, 3] and ends.count == 27
+    assert float(deep.target.kernel.variance) == np.float32(sigma**2)
+    np.testing.assert_allclose(ends.positions, truth.endpoints.positions, rtol=1e-6)
+    np.testing.assert_allclose(float(jnp.sum(ends.weights)), 1.0, rtol=1e-5)
+    assert deep.data.shape == (500, WIDE) and deep.held.shape == (200, WIDE)
+    # every datum is σ √D from an endpoint, give or take: |y − e|² / σ² is a χ² of 3
+    apart = jnp.sum((deep.data[:, None, :] - ends.positions[None, :, :]) ** 2, axis=-1)
+    nearest = jnp.min(apart, axis=1) / sigma**2
+    assert 2.5 < float(jnp.mean(nearest)) < 3.5 and float(jnp.max(nearest)) < 30.0
+    again = Scene.drawn(jax.random.key(1), 3, WIDE, 500, 200, sigma, 3, basis, basis)
+    np.testing.assert_array_equal(np.asarray(again.data), np.asarray(deep.data))
+
+
+def test_a_truth_on_no_features_is_of_one_level() -> None:
     flat = Scene.drawn(jax.random.key(3), 5, 4, 400, 300, 0.3)
     assert flat.target.levels is None and flat.target.particles.count == 5
-
-
-def test_every_path_is_the_mixture_of_the_endpoints(deep: Scene, point: Cascade) -> None:
-    """Through every prefix the E-step is that of the flat mixture of the endpoints."""
-    moments = every(deep)(point)
-    flat = Direct(Batches.cut(deep.data, 128), KERNELS[-1])(point.endpoints)
-    assert float(moments.excess) == pytest.approx(float(flat.excess), rel=1e-5)
-    held = flat.held.reshape(5, 3, 4)
-    np.testing.assert_allclose(moments.held, held.sum((1, 2)), atol=1e-3)
-    np.testing.assert_allclose(moments.maps[0].held, held.sum((0, 2)), atol=1e-3)
-    np.testing.assert_allclose(moments.maps[1].held, held.sum((0, 1)), atol=1e-3)
-    assert int(moments.count) == 300
-    two = Cascade(point.shifts, point.maps[:1])
-    shallow = Chosen(Batches.cut(deep.data, 128), KERNELS[:2], 100)(two)
-    level = Direct(Batches.cut(deep.data, 128), KERNELS[1])(two.endpoints)
-    assert float(shallow.excess) == pytest.approx(float(level.excess), rel=1e-5)
-
-
-def test_fewer_prefixes_hold_no_more(deep: Scene, point: Cascade) -> None:
-    whole, few = every(deep)(point), every(deep, 2)(point)
-    assert float(few.excess) < float(whole.excess) - 1.0
-    assert float(jnp.sum(few.held)) == pytest.approx(300.0, rel=1e-4)
-
-
-def written(
-    deep: Scene,
-    shifts: Float[Array, "Q D"],
-    first: Float[Array, "R D D"],
-    second: Float[Array, "S D D"],
-    logits: tuple[Float[Array, " Q"], Float[Array, " R"], Float[Array, " S"]],
-) -> Float[Array, ""]:
-    """``F`` written out over every path, less ``N H``."""
-    logs = [one - jax.nn.logsumexp(one) for one in logits]
-    ends = shifts[:, None, :] + scale(1) * product("kab,jb->jka", first, shifts)
-    ends = ends[:, :, None, :] + scale(2) * product("mab,jkb->jkma", second, ends)
-    away = jnp.sum((deep.data[:, None, None, None, :] - ends[None]) ** 2, axis=-1)
-    weights = logs[0][:, None, None] + logs[1][None, :, None] + logs[2][None, None, :]
-    scores = weights[None] + 0.5 * WIDE - away / (2.0 * float(KERNELS[-1].variance))
-    like = jnp.sum(jax.nn.logsumexp(scores.reshape(scores.shape[0], -1), axis=1))
-    priors = 0.5 * GAMMA * jnp.sum(shifts**2) + 0.5 * LAMBDA * (
-        jnp.sum(first**2) + jnp.sum(second**2)
-    )
-    return -like + priors - (A - 1.0) * (jnp.sum(logs[0]) + jnp.sum(logs[1]) + jnp.sum(logs[2]))
-
-
-type Logits = tuple[Float[Array, " Q"], Float[Array, " R"], Float[Array, " S"]]
-type Slopes = tuple[Float[Array, "Q D"], Float[Array, "R D D"], Float[Array, "S D D"], Logits]
-
-
-def sloped(
-    deep: Scene,
-    shifts: Float[Array, "Q D"],
-    first: Float[Array, "R D D"],
-    second: Float[Array, "S D D"],
-    logits: Logits,
-) -> Slopes:
-    """The slope of ``written`` in every atom and in the logits of every level."""
-    slopes = jax.grad(written, argnums=(1, 2, 3, 4))  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-    return slopes(deep, shifts, first, second, logits)  # pyright: ignore[reportUnknownVariableType]
-
-
-def test_the_slope_is_the_block_times_the_way_to_the_best(deep: Scene, point: Cascade) -> None:
-    """For a shift, a map before the last level and a map of the last: the slope of ``F``
-    in the atom is its block times how far the atom is from its best, and the slope in the
-    logits of a level is that of its M-step."""
-    moments: PathMoments = every(deep)(point)
-    best, variance = aim().best(point, moments), float(KERNELS[-1].variance)
-    shifts, first, second = point.shifts.positions, point.maps[0].matrices, point.maps[1].matrices
-    logits = (point.shifts.logits, point.maps[0].logits, point.maps[1].logits)
-    value = written(deep, shifts, first, second, logits)
-    assert float(value) == pytest.approx(float(aim().potential(point, moments)), rel=1e-5)
-    slopes = sloped(deep, shifts, first, second, logits)
-    eye = identity(WIDE)
-    of_shift = moments.block / variance + GAMMA * eye
-    np.testing.assert_allclose(
-        slopes[0], product("jab,jb->ja", of_shift, shifts - best.shifts.positions), atol=2e-2
-    )
-    inner = (scale(1) ** 2 / variance) * moments.maps[0].block + LAMBDA * identity(WIDE**2)
-    way = (first - best.maps[0].matrices).reshape(3, WIDE**2)
-    np.testing.assert_allclose(
-        slopes[1], product("kij,kj->ki", inner, way).reshape(3, WIDE, WIDE), atol=2e-2
-    )
-    last = (scale(2) ** 2 / variance) * moments.maps[1].block + LAMBDA * eye
-    np.testing.assert_allclose(
-        slopes[2], product("kab,kbc->kac", second - best.maps[1].matrices, last), atol=2e-2
-    )
-    assert float(jnp.max(jnp.abs(slopes[0]))) > 50.0 and float(jnp.max(jnp.abs(slopes[1]))) > 50.0
-    levels = (
-        (point.shifts, best.shifts),
-        (point.maps[0], best.maps[0]),
-        (point.maps[1], best.maps[1]),
-    )
-    for slope, (here, there) in zip(slopes[3], levels, strict=True):
-        mass = 300.0 + here.count * (A - 1.0)
-        np.testing.assert_allclose(slope, mass * (here.weights - there.weights), atol=2e-3)
-
-
-def test_an_atom_that_holds_nothing_goes_to_its_prior(deep: Scene, point: Cascade) -> None:
-    logits = point.maps[0].logits.at[1].set(-jnp.inf)
-    without = Cascade(point.shifts, (Maps(point.maps[0].matrices, logits), point.maps[1]))
-    best = aim().best(without, every(deep)(without))
-    np.testing.assert_allclose(best.maps[0].matrices[1], 0.0, atol=1e-6)
-    assert float(jnp.max(jnp.abs(best.maps[0].matrices[0]))) > 0.05
-
-
-def test_steps_at_half_the_way_go_down(deep: Scene, point: Cascade) -> None:
-    """From this point on this scene; at the whole way the potential of three levels moved
-    together does rise, which is why nothing is claimed of it."""
-    step, at, values = Step(every(deep), aim(), real(0.5)), point, list[float]()
-    for _ in range(60):
-        at, info = step(at)
-        values.append(float(info.potential))
-    rises = np.diff(np.asarray(values))
-    assert values[-1] < values[0] - 100.0 and float(rises.max()) < 1e-4 * abs(values[-1])
-
-
-def test_the_paths_that_arrive(deep: Scene) -> None:
-    truth = deep.target.levels
-    assert truth is not None
-    arrived = Arrived.of(deep, KERNELS, 100, 4, BUDGET)
-    assert int(arrived.found(truth)) == 64
-    away = Cascade(Particles(truth.shifts.positions + 5.0, truth.shifts.logits), truth.maps)
-    assert int(arrived.found(away)) == 0
-    # two shifts at one place make two paths of one endpoint: their weights count together
-    twice = jnp.concatenate([truth.shifts.positions, truth.shifts.positions[:1]])
-    shared = reals(0.125, 0.25, 0.25, 0.25, 0.125)
-    assert int(arrived.found(Cascade(Particles.weighing(twice, shared), truth.maps))) == 64
-    # a path is to weigh a datum, 1/300, with those that end where it does: the 16 of a
-    # shift too light are found only where a path of another shift ends as near
-    light = Particles.weighing(truth.shifts.positions, reals(0.001, 0.333, 0.333, 0.333))
-    assert 48 <= int(arrived.found(Cascade(light, truth.maps))) < 64
-    score = Score.through(deep, KERNELS[:2] + (deep.target.kernel,), 100, 4, BUDGET)
-    assert abs(score.divergence(truth)) < 1e-4
-
-
-def test_the_maps_of_a_cascade_are_kept(tmp_path: Path, point: Cascade) -> None:
-    row = Row(73, 0.09, 3.25, 90.0, 2.125, 2.0, 5, 5.5, 2, 3.5)
-    with Lines.opened(tmp_path / "fit", {}) as lines:
-        lines.row(row, point)
-        lines.finished(row, point, True)
-    final = np.load(tmp_path / "fit" / "final.npz")
-    assert final["positions"].shape == (5, 3) and final["maps_1"].shape == (3, 3, 3)
-    assert final["maps_2"].shape == (4, 3, 3) and final["map_weights_2"].sum() == pytest.approx(1.0)
-
-
-def test_every_level_of_a_cascade_is_kept_for_the_board(
-    tmp_path: Path, deep: Scene, point: Cascade
-) -> None:
-    """In the store a fit of three levels has every level as affine rules, a level not yet
-    opened as the one atom that moves nothing; and the board's own tree of what is kept
-    ends where the cascade does."""
-    store = Store(tmp_path)
-    told = "--name why --k 4 --d 3 --n 300 --held 200 --sigma 0.3 --seed 1 --levels 3 --stages 3"
-    settings = Settings.parsed([*told.split(), "--particles", "5", "--theta2", "0.3333"])
-    rows = [
-        Row(10, 0.5, 3.5, 100.0, 2.5, 2.0, 3, 4.5),
-        Row(20, 0.2, 3.25, 90.0, 2.25, 2.0, 9, 4.5, 1, 2.5),
-        Row(30, 0.09, 3.0, 80.0, 2.125, 2.0, 40, 4.5, 2, 3.5),
-    ]
-    with Stored.opened(store, settings, deep, Given.of(settings, deep)) as stored:
-        stored.row(rows[0], point.shifts)
-        stored.row(rows[1], Cascade(point.shifts, point.maps[:1]))
-        stored.row(rows[2], point)
-        stored.finished(rows[2], point, True)
-    run = store.run(stored.run_id)
-    assert run is not None and run["status"] == "done"
-    params = run["params"]
-    assert (params["L"], params["levels"], params["scales"]) == (3, 3, [1.0, 0.5, 0.25])
-    assert params["affine"] is True and params["ks"] == [4, 4, 4]
-    assert params["temperature"] == pytest.approx(Given.of(settings, deep).variances[2])
-    steps = store.steps(stored.run_id)
-    assert [step["alive"] for step in steps] == [[5, 1, 1], [5, 3, 1], [5, 3, 4]]
-    assert [step["t"] for step in steps] == [0.5, 0.2, 0.09]
-    results = {row["level"]: row for row in store.results(stored.run_id)}
-    assert [(results[at]["alive"], results[at]["truth_atoms"]) for at in (0, 1, 2)] == [
-        (5, 4),
-        (3, 4),
-        (4, 4),
-    ]
-    folder = store.folder(stored.run_id)
-    seen = np.load(folder / "scene.npz")
-    assert str(seen["group"]) == "affine" and seen["scales"].tolist() == [1.0, 0.5, 0.25]
-    assert seen["atoms_0"].shape == (4, 12) and seen["atoms_2"].shape == (4, 12)
-    early = np.load(folder / "000010.npz")
-    assert early["atoms_1"].shape == (1, 12) and not early["atoms_1"].any()
-    assert early["weights_2"].tolist() == [1.0]
-    assert np.load(folder / "final.npz")["maps_2"].shape == (4, 3, 3)
-    # the board reads it: three levels in every frame, and a tree that ends at the endpoints
-    board = Frames(store)
-    assert board.scene(stored.run_id)["levels"] == 3
-    frames = board.frames(stored.run_id)
-    assert len(frames) == 4 and all(len(frame["levels"]) == 3 for frame in frames)
-    assert [len(level["p"]) for level in frames[0]["tree"]["levels"]] == [5, 5, 5]
-    assert [len(level["p"]) for level in frames[2]["tree"]["levels"]] == [5, 15, 60]
-    tree = Tree.of(Law.read(folder / "000030.npz"), [1.0, 0.5, 0.25], np.zeros(3), 10_000)
-    ends, held = tree.levels[-1]["x"], tree.levels[-1]["w"]
-    truly = np.asarray(point.endpoints.positions, float)
-    away = np.linalg.norm(truly[:, None, :] - ends[None, :, :], axis=-1)
-    nearest = away.argmin(axis=1)
-    assert sorted(nearest.tolist()) == list(range(60)) and away.min(axis=1).max() < 1e-5
-    np.testing.assert_allclose(held[nearest], np.asarray(point.endpoints.weights), rtol=1e-4)
-    # a slot of no weight is kept, and is not alive
-    logits = point.maps[1].logits.at[2].set(-jnp.inf)
-    fewer = Cascade(point.shifts, (point.maps[0], Maps(point.maps[1].matrices, logits)))
-    with Stored.opened(store, settings, deep, Given.of(settings, deep)) as again:
-        again.row(rows[2], fewer)
-    assert store.steps(again.run_id)[0]["alive"] == [5, 3, 3]
-    assert np.load(store.folder(again.run_id) / "000030.npz")["atoms_2"].shape == (4, 12)
-
-
-def test_a_truth_of_fewer_levels_than_the_fit_is_kept_with_as_many(tmp_path: Path) -> None:
-    flat = Scene.drawn(jax.random.key(3), 5, 4, 400, 300, 0.3)
-    told = "--name why --k 5 --d 4 --n 400 --held 300 --sigma 0.3 --seed 3 --stages 2"
-    settings = Settings.parsed([*told.split(), "--particles", "6", "--theta2", "0.3333"])
-    store = Store(tmp_path)
-    with Stored.opened(store, settings, flat, Given.of(settings, flat)) as stored:
-        pass
-    seen = np.load(store.folder(stored.run_id) / "scene.npz")
-    assert seen["atoms_0"].shape == (5, 20) and seen["atoms_1"].shape == (1, 20)
-    assert seen["weights_1"].tolist() == [1.0] and seen["scales"].tolist() == [1.0, 0.5]
-    assert Frames(store).scene(stored.run_id)["levels"] == 2
-
-
-def test_three_levels_from_the_command_line(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    folder = tmp_path / "run"
-    told = "--name why --k 3 --d 3 --levels 3 --stages 3 --theta2 0.333 --n 600 --held 200"
-    more = "--sigma 0.05 --pace 0.5 --every 20 --most 200 --record lines --out"
-    monkeypatch.setattr(sys, "argv", ["dyadic", *told.split(), *more.split(), str(folder)])
-    main()
-    rows = [json.loads(line) for line in (folder / "rows.jsonl").read_text().splitlines()]
-    assert sorted({row["level"] for row in rows}) == [0, 1, 2]
-    kernels = [next(row["variance"] for row in rows if row["level"] == level) for level in range(3)]
-    assert kernels[1] == pytest.approx(kernels[0] / 4.0) and kernels[2] == pytest.approx(
-        kernels[0] / 16.0
-    )
-    assert [row["step"] for row in rows] == sorted(row["step"] for row in rows)
-    assert all(math.isfinite(row["nll"]) and math.isfinite(row["held"]) for row in rows)
-    final = np.load(folder / "final.npz")
-    assert final["positions"].shape == (33, 3) and final["maps_2"].shape == (33, 3, 3)
-    settings = json.loads((folder / "settings.json").read_text())
-    assert settings["particles"] == 33 and len(settings["t"]) == 3
-    assert json.loads((folder / "ended.json").read_text())["status"] == "done"
+    with pytest.raises(ValueError):
+        Scene.drawn(jax.random.key(3), 5, 4, 400, 300, 0.3, 3)

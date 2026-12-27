@@ -1,0 +1,469 @@
+\documentclass[anon,12pt,cleveref]{colt2026} % Anonymized submission
+%\documentclass[final,12pt,cleveref]{colt2026} % Include author names
+
+% Loaded by the class: amsmath, amssymb, natbib, graphicx, url, xcolor, algorithm2e,
+% hyperref, and (with the cleveref option) cleveref.
+
+\usepackage{mathtools}
+\usepackage{bm}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+
+\usepackage{booktabs}
+\usepackage{enumitem}
+
+% algorithm2e (loaded by the class) defines these names; free them for algpseudocode
+\let\For\relax \let\ForAll\relax \let\While\relax \let\Repeat\relax
+\let\If\relax \let\Else\relax \let\Return\relax
+\usepackage[noend]{algpseudocode}
+
+\input{macros.tex}
+\input{commands.tex}
+
+\title[Density Estimation under a Multiscale Compositional Prior]{Density Estimation under a Multiscale Compositional Prior: End-to-End Guarantees}
+\coltauthor{%
+ \Name{Your Name} \Email{you@domain.edu}\\
+ \addr Affiliation%
+}
+
+\begin{document}
+\maketitle
+
+%------------------------------------------------------------------------------
+\section{Introduction}
+
+Deep learning has succeeded across many domains, from  natural language \todo{cite} and 2D and 3D computer vision \todo{cite} to protein structure prediction \todo{cite} .
+%
+Empirically, the power comes
+from the following recipe -- a deep overparametrized nonlinear model, random initialization, and gradient-based training on finite data -- which reliably yields good predictions on unseen data.
+%
+As the success of the field has outpaced mathematical theory behind it, the progress remains mostly empirical and principled design becomes difficult mostly relying on \todo{}.
+
+%
+There exist theoretical results that rigorously answer some questions about neural networks.
+% 
+For example, using non-polynomial activation functions guarantees universal approximation \todo{cite}, but the result says nothing about the dynamics of training.
+%   
+The Neural Tangent Kernel \todo{cite} established a parallel between kernel methods and infinitely wide neural networks, yielding a convergence guarantee.
+%   
+However, in this regime the model becomes linear in its parameters: the neurons don't move and no learning of features occurs.
+%   
+The mean-field analysis \todo{cite Mei-Montanari-Nguyen, Chizat-Bach} keeps gradient training  by treating the neurons as a measure and the training as a Wasserstein gradient flow, but their global convergence guarantee for two-layer networks has resisted extension beyond two layers.
+% 
+Each of these results buys its guarantee by giving up one ingredient of the practical recipe: the training dynamics, the nonlinearity, or the depth.
+%   
+An \emph{end-to-end theory} of deep learning -- connecting the actual training procedure of a deep network to the statistical structure it recovers from finite data --- remains out of reach.
+
+Prior deep models: deep gaussian mixture, random hierarchical model, etc. Their results and limitations.
+% On the other hand, there are classical methods with end to end results, but limited expressivity. Examples. We understand what the data is, we can fully interpret the model. However, they all lost to the deep learning on the data domain, as they were too simple to capture the real data.
+
+In this work we try to connect the worlds by providing an end-to-end result for a deep overparametrized non-linear model. We state the data distribution and show how gradient descent based algorithm recovers the right parametrization with provable convergence and approximation guarantee.
+%
+Our contributions are as follows.
+\begin{itemize}
+	\item \textbf{Data model.} We introduce the dyadic cascade, a deep generative model
+	      with a prior over its parameters. It approximates every compactly supported
+	      distribution, and its prior favours multiscale, compositional data (\cref{sec:data-model}).
+	\item \textbf{Algorithm and guarantee.} We give a gradient-based algorithm that fits
+	      a cascade level by level from a random start, and we bound its running time and the
+	      error of the fitted data distribution on unseen samples (\cref{sec:em}).
+	\item \textbf{Experiments.} Experiments on \todo{data} support the theory and show
+	      that the algorithm scales on GPUs (\cref{sec:experiments}).
+\end{itemize}
+
+% \subsection{Overview of results}
+% \label{sec:overview}
+% % (1) Setup, two or three sentences: what a cascade $\theta$ is and what its data
+% %     distribution $p_\theta$ is. No other symbols.
+% % (2) The two properties of the model, one sentence each, with pointers:
+% %     expressivity (\cref{prop:universal}) and structure under the prior.
+% % (3) The main result:
+% \begin{theorem}[informal; see \cref{thm:fit}]\label{thm:informal}
+% 	Let $y_1, \dots, y_N$ be samples from a cascade $\theta^\star$ of depth $L$
+% 	\todo{conditions}. Then \Fit{} runs in time \todo{cost} and returns $\hat\theta$ with
+% 	$\KL\bigl(p_{\theta^\star} \,\|\, p_{\hat\theta}\bigr) \le$ \todo{rate}.
+% \end{theorem}
+% (4) What is assumed, one or two sentences: the data come from a cascade, and the
+%     condition on the start.
+% \newpage
+
+\section{Preliminaries}
+
+\paragraph{Notation.}
+
+% \begin{itemize}
+% 	\item def: statistical manifold
+% 	\item fisher metric
+% 	\item W2 metric
+% \end{itemize}
+
+\begin{definition}[Bargmann--Fock fields of length scale $\lambda$]\label{def:bargmann-fock}
+	Let $\lambda > 0$. The \emph{Bargmann--Fock scalar field of length scale $\lambda$}
+	on $\R^d$ is the centred Gaussian random field
+	$\scalarfield \colon \R^d \to \R$ with covariance
+	\begin{equation*}
+		\mathbb E\, \scalarfield(x)\, \scalarfield(y) \;=\;
+		\exp\Bigl( - \frac{\lVert x - y \rVert^2}{2 \lambda^2} \Bigr),
+		\qquad x, y \in \R^d .
+	\end{equation*}
+	Equivalently, for i.i.d.\ standard Gaussians $(a_\alpha)_{\alpha \in \N_0^d}$,
+	\begin{equation*}
+		\scalarfield(x) \;=\; e^{-\lVert x \rVert^2 / (2 \lambda^2)}
+		\sum_{\alpha \in \N_0^d}
+		a_\alpha\, \frac{x^\alpha}{\lambda^{|\alpha|} \sqrt{\alpha!}} ,
+	\end{equation*}
+	a series that converges almost surely and defines a real-analytic function; here
+	$x^\alpha = \prod_{c=1}^{d} x_c^{\alpha_c}$, $|\alpha| = \sum_{c=1}^{d} \alpha_c$ and
+	$\alpha! = \prod_{c=1}^{d} \alpha_c!$.
+	The \emph{Bargmann--Fock vector field of length scale $\lambda$} is the random field
+	$\vecfield = (\scalarfield_1, \dots, \scalarfield_d) \colon \R^d \to \R^d$ whose
+	coordinates are independent Bargmann--Fock scalar fields of length scale $\lambda$,
+	so that
+	\begin{equation*}
+		\mathbb E\, \vecfield(x)\, \vecfield(y)^{\top} \;=\;
+		\exp\Bigl( - \frac{\lVert x - y \rVert^2}{2 \lambda^2} \Bigr)\, \Id,
+		\qquad x, y \in \R^d .
+	\end{equation*}
+\end{definition}
+
+\newpage
+
+
+\section{Dyadic Cascade [3p]}
+
+\label{sec:data-model}
+
+This section introduces our data model, which has three parts that we keep apart
+throughout. A \emph{dyadic cascade} is a generator: a sequence of levels, each a family
+of scalar and vector fields, that moves a start point once per level, by a step of size
+$2^{-i}$ at level $i$ (\cref{def:cascade}). Its \emph{data distribution} is the law of the
+point this produces, observed through noise (\cref{def:noise}). A cascade is thus a
+parameter, and its data distribution is a probability measure on $\R^d$. Finally, the
+\emph{prior} is a probability distribution over cascades themselves, obtained by drawing
+all fields as independent Gaussian random fields (\cref{def:cascade-law}). A sample from
+the prior is one cascade, which in turn has one data distribution.
+
+We then establish two properties. First, cascades lose no expressivity: every
+probability distribution on $\R^d$ is approximated arbitrarily well by the data
+distribution of some cascade. Second, the prior favours structure: with high
+probability, the data distribution of a cascade drawn from it is hierarchical,
+multiscale and compositional, properties we believe many real datasets share.
+
+\begin{definition}[Dyadic Cascade]\label{def:cascade}
+	Fix a domain $\domain$ and a start $x_0 \in \domain$.
+	A scalar field is a function $\scalarfield \colon \domain \to \R$, and
+	a vector field is a function $\vecfield \colon \domain \to \domain$, with norm
+	$\lVert \vecfield \rVert = \sup_{x \in \domain}
+		\lVert \vecfield(x) \rVert / (1 + \lVert x \rVert)$.
+	%
+	\emph{Level $i \in \N$} is a countable family of pairs
+	$\bigl(\scalarfield^{(i)}_j, \vecfield^{(i)}_j\bigr)_{j \in \N}$. At an input state $x \in \domain$
+	it gives the atomic probability measure on vector fields
+	\begin{equation*}
+		\mu^{(i)}_x \;=\; \sum_{j=1}^{\infty} w^{(i)}_j(x)\, \delta_{\vecfield^{(i)}_j},
+		\qquad
+		w^{(i)}_j(x) \;=\;
+		\frac{\exp\bigl(\scalarfield^{(i)}_{j}(x)\bigr)}
+		{\sum_{j'=1}^{\infty} \exp\bigl(\scalarfield^{(i)}_{{j'}}(x)\bigr)},
+	\end{equation*}
+	where the sum in the denominator is assumed finite for every $x$.
+	The parameter of the cascade is the sequence $\mu = (\mu^{(i)})_{i \in \N}$ of the
+	kernels $\mu^{(i)} \colon x \mapsto \mu^{(i)}_x$, assumed
+	to have uniformly bounded first moments,
+	\begin{equation}\label{eq:cascade-moment}
+		\sup_{i \in \N,\; x \in \domain}\;
+		\sum_{j=1}^{\infty} w^{(i)}_j(x)\, \bigl\lVert \vecfield^{(i)}_j \bigr\rVert \;<\; \infty .
+	\end{equation}
+	The \emph{dyadic cascade} is the law $\nu_\mu$ of the endpoint $x_\infty$ generated by
+	\begin{equation}\label{eq:cascade-gen}
+		\vecfield_i \sim \mu^{(i)}_{x_{i-1}}, \qquad
+		x_i = x_{i-1} + 2^{-i}\, \vecfield_i(x_{i-1}), \qquad i \in \N, \qquad
+		x_\infty = \lim_{i \to \infty} x_i .
+	\end{equation}
+	The limit exists almost surely by \cref{eq:cascade-moment}. A cascade of depth $L$ with
+	$m$ atoms per level is the case where level $i$ has $m$ pairs for $i \le L$ and the
+	single pair with $\vecfield = 0$ for $i > L$. Then, with $x_i(\mathbf j)$ the state after
+	level $i$ along the path $\mathbf j = (j_1, \dots, j_L)$, which takes the pair $j_i$
+	at level $i$,
+	\begin{equation}\label{eq:cascade-density}
+		\nu_\mu \;=\; \sum_{\mathbf j \in [m]^L}
+		\Bigl( \prod_{i=1}^{L} w^{(i)}_{j_i}\bigl( x_{i-1}(\mathbf j) \bigr) \Bigr)\,
+		\delta_{x_L(\mathbf j)} .
+	\end{equation}
+\end{definition}
+
+
+\begin{definition}[Infinitely divisible noise]\label{def:noise}
+	A \emph{noise} is a family $(\kappa_t)_{t \ge 0}$ of probability measures on $\domain$,
+	weakly continuous in $t$, with $\kappa_0 = \delta_0$ and
+	$\kappa_s * \kappa_t = \kappa_{s+t}$; by default
+	$\kappa_t = \mathcal N(0, t\,\Id)$.
+	The cascade \emph{observed at noise level $t$} is the law of $y = x_\infty + \xi$
+	with $\xi \sim \kappa_t$ independent of $x_\infty$,
+	\begin{equation}\label{eq:cascade-observed}
+		p_{\mu, t} \;=\; \nu_\mu * \kappa_t,
+		\qquad\text{so that}\qquad
+		p_{\mu, s+t} \;=\; p_{\mu, s} * \kappa_t .
+	\end{equation}
+	The data are observed at $t = \sigma^2$.
+\end{definition}
+
+
+% \begin{remark}
+% 	The main intuition behind the model is that the distribution over $m^L$ of endpoints is represented only by $Lm$ parameters.
+% \end{remark}
+
+
+% \Cref{fig:cascade} illustrates the construction in the linear instance of the following
+% remark: the parameter, one label path, and the observed mixture.
+
+
+\begin{figure}[t]
+	\centering
+	\includegraphics[width=\textwidth]{figures/cascade_construction}
+	% \caption{The cascade of \cref{def:cascade} on $\cX = \R^2$ with the translation action
+	% 	($L = 3$, $m_i = 3$, dyadic scales).
+	% 	\textbf{(a--c)}~The parameter $\theta$: the levels' atomic measures --- arrows are
+	% 	the increments $u^{(i)}_j$, dot area the weights
+	% 	$\bar w^{(i)}_j$; the scales $s_i$ appear in the trajectory of (d).
+	% 	\textbf{(d)}~The latent variable: one label path $z = (z_1, z_2, z_3)$ (bold; the chosen
+	% 	atoms are circled in (a--c)) determines the trajectory
+	% 	$x_i = x_{i-1} + s_i\, u^{(i)}_{z_i}$ among the $3^3 = 27$ root-to-leaf paths (faint).
+	% 	\textbf{(e)}~The data model: only the endpoint is observed, through the heat kernel at
+	% 	time $\sigma^2$, so $p_\theta(y)$ is a mixture of $27$ Gaussians, one per path ---
+	% 	$m^L$ components from $Lm$ parameters, with coarse clusters splitting into sub-clusters
+	% 	at the separated scales; this is the structure the samples (grey) carry and
+	% 	\cref{sec:em} estimates.}
+	\label{fig:cascade}
+\end{figure}
+
+
+\begin{definition}[Distribution over dyadic cascades]\label{def:cascade-law}
+	Given domain $\domain$, scalars $\deff, \lambda$ such that $\lambda > 0$, $\deff \leq d$ and
+	$m = 2^{\deff}$ is an integer, let  $x_0 = 0_d $ and, in the
+	multi-index notation of \cref{def:bargmann-fock},
+	\begin{equation*}
+		\phi_\alpha(x) \;=\; \exp\left(-\frac{\lVert x \rVert^2 }{2 \lambda^2}\right)\,
+		\frac{x^\alpha}{\lambda^{|\alpha|} \sqrt{\alpha!}},
+		\qquad x \in \R^d, \quad \alpha \in \N_0^d .
+	\end{equation*}
+	Let the coefficients
+	$
+		a^{(i)}_{j,\alpha} \sim \mathcal N(0, 1),
+		b^{(i)}_{j,\alpha} \sim \mathcal N(0, \Id) \ \text{in } \R^d,
+		i \in \N,  j \in [m],  \alpha \in \N_0^d,
+	$
+	be independent, and set
+	\begin{equation*}
+		\scalarfield^{(i)}_j(x) \;=\; \sum_{\alpha \in \N_0^d} a^{(i)}_{j,\alpha}\, \phi_\alpha(x),
+		\qquad
+		\vecfield^{(i)}_j(x) \;=\; \sum_{\alpha \in \N_0^d} b^{(i)}_{j,\alpha}\, \phi_\alpha(x) .
+	\end{equation*}
+	Almost surely every series converges at every $x$ and defines a real-analytic
+	field; the $\scalarfield^{(i)}_j$ are Bargmann--Fock scalar fields and the
+	$\vecfield^{(i)}_j$ Bargmann--Fock vector fields of length scale $\lambda$, all
+	independent.
+	The \emph{distribution over dyadic cascades} $\Pi_{\deff, d, \lambda}$ is the law of
+	the parameter $\mu = (\mu^{(i)})_{i \in \N}$ whose level $i$ is the family
+	$\bigl(\scalarfield^{(i)}_j, \vecfield^{(i)}_j\bigr)_{j \in [m]}$
+	(\cref{def:cascade}). A \emph{random dyadic cascade} is the law $\nu_\mu$ for
+	$\mu \sim \Pi_{\deff, d, \lambda}$.
+	For $\Pi_{\deff, d, \lambda}$-almost every $\mu$ the limit in \cref{eq:cascade-gen}
+	exists almost surely, because along a generated path the moves
+	$\vecfield_i(x_{i-1})$, $i \in \N$, are i.i.d.\ $\mathcal N(0, \Id)$.
+\end{definition}
+
+
+Our first result is that the model loses no expressivity: every probability distribution
+on $\R^d$ with bounded support is approximated to any accuracy by the law of some
+cascade, and for a distribution of low dimension a small number of atoms per level
+suffices.
+\begin{proposition}[Universal approximation]\label{prop:universal}
+	Let $d \in \N$ and $\lambda > 0$, and let $\phi_\alpha$ be as in \cref{def:cascade-law}.
+	The laws $\nu_\mu$ of dyadic cascades on $\R^d$ of finite depth, with finitely many
+	atoms per level and with scalar and vector fields that are finite linear combinations
+	of the $\phi_\alpha$, are dense in the compactly supported probability measures on
+	$\R^d$. In other words, given any compactly supported probability measure $\rho$ on
+	$\R^d$ and $\varepsilon > 0$, there is such a cascade $\mu$ with
+	$W_\infty(\nu_\mu, \rho) < \varepsilon$.
+\end{proposition}
+
+% The cascade of (ii) has $L m$ atoms, while its law has up to $m^L$ support points. A path
+% through it carries at most $L\, \deff$ bits, the number needed to locate a point of
+% $\supp \rho$ to precision $R\, 2^{-L}$.
+The main idea of the proof is to define a cascade directly from the \todo{} (see \todo{}). This construction shows a clear connection between \todo{} and \todo{}.
+
+\begin{proposition}
+	Sample from the distribution will have some nice properties with some probability.
+\end{proposition}
+
+
+
+\newpage
+
+
+\newcommand{\obs}{\tilde x}            % the observation: the endpoint, observed through the kernel
+\newcommand{\pathm}{\mu_\theta}        % the path measure a parameter induces
+\newcommand{\compose}{F}               % the endpoint map
+
+
+
+\section{Optimization Algorithm [3-4p]}
+\label{sec:em}
+
+We estimate the cascade by maximum a posteriori under the prior of
+\cref{def:cascade-law}. Given data $\data = (y_1, \dots, y_N)$ with $y_n \in \R^d$ and a
+noise level $t > 0$, the estimator is
+\begin{gather}
+	\hat\theta \;\in\; \argmin_{\theta \in \Theta}\; \nll(\data, \theta \mid t)
+	% ,
+	% \label{eq:map}
+	% \\
+	% \nll(\data, \theta \mid t)
+	= \arg \min
+	\underbrace{- \sum_{n=1}^{N} \log p_{\theta, t}(y_n)}_{\nll(\data \mid \theta,\, t)}
+	\;+\; \underbrace{\tfrac12 \lVert \theta \rVert^2}_{\nll(\theta)} .
+	\label{eq:objective}
+\end{gather}
+Here $\theta = \bigl( a^{(i)}_{j,\alpha},\, b^{(i)}_{j,\alpha} \bigr)$ collects the
+coefficients of all fields,
+$\lVert \theta \rVert^2 = \sum_{i, j, \alpha} \bigl( (a^{(i)}_{j,\alpha})^2
+	+ \lVert b^{(i)}_{j,\alpha} \rVert^2 \bigr)$
+is the negative log-density of the prior up to a constant, and
+$\Theta = \{ \theta : \lVert \theta \rVert < \infty \}$.
+We write $\theta^{(i)}$ for the coefficients of level $i$ and
+$\theta^{(\le i)} = \bigl( \theta^{(1)}, \dots, \theta^{(i)} \bigr)$ for those of the
+first $i$ levels.
+
+Minimizing \cref{eq:objective} directly meets two obstacles.
+\begin{enumerate}[label=(\roman*)]
+	\item \emph{Non-convexity.} The objective is invariant under permutations of the
+	      atoms of a level, and levels can trade structure with one another. A descent
+	      from a generic start therefore typically ends in a poor local minimum.
+	\item \emph{Exponential cost.} By \cref{eq:cascade-density}, the density
+	      $p_{\theta, t}(y)$ of a cascade of depth $L$ with $m$ atoms per level is a sum
+	      over all $m^L$ paths, so one evaluation of the objective costs $O(N m^L)$.
+\end{enumerate}
+
+Our algorithm overcomes both and takes an advantage of the geometry with three ingredients.
+\begin{enumerate}[label=(\roman*)]
+	\item \emph{Levels are fitted one at a time, from coarse to fine.} Stage $i$ fits the
+	      first $i$ levels at a noise level $t_i$ matched to the moves of level $i$,
+	      starting from the fit of stage $i - 1$. This helps twice. Once the first
+	      $i - 1$ levels are fitted well, each datum is explained by a few prefixes, so
+	      the sum over paths is well approximated by a few of its terms
+	      (\textbf{ref}). And because the scales are dyadic, the levels finer than $i$
+	      are hidden under noise of level $t_i$, so the greedy order loses nothing
+	      (\textbf{ref}).
+	\item \emph{Each new level is modestly over-parametrized.} The non-convexity that
+	      remains lies within a single level. We open a level with $O(m \log m)$ random
+	      atoms in place of $m$; with high probability every atom of the truth then has a
+	      start in its basin of attraction (\textbf{ref}).
+	\item \emph{The descent uses the Fisher metric.} Within a stage the parameters move
+	      by a descent preconditioned with the Fisher information of the model, the
+	      natural geometry of the problem, which gives fast convergence (\textbf{ref}).
+\end{enumerate}
+
+
+The complete algorithm and it's guarantees are stated below.
+
+\begin{algorithm}[t]
+	\floatconts
+	{alg:fit}
+	{\caption{\Fit: Level-by-level fit of a dyadic cascade}}
+	{\begin{algorithmic}[1]
+			\Require data $y_1, \dots, y_N \in \R^d$; depth $L$; $\deff$ and $\lambda$ that define the prior \todo{elaborate}
+			\Ensure fitted levels $\hat\theta^{(\le L)}$
+			\State $\hat\theta^{(\le 0)} \gets \emptyset$
+			\Comment{no levels: the cascade is $\delta_{x_0}$}
+			\For{$i = 1, \dots, L$}
+			\State $t_i \gets 4^{-i}\, t_0$
+			\Comment{noise matched to the moves of level $i$}
+			\State draw $\xi^{(i)} \sim \mathcal N(0, \Id)$
+			\Comment{level $i$ overparametrized}
+			\State $\theta_{\mathrm{start}} \gets \bigl( \hat\theta^{(\le i-1)},\ \xi^{(i)} \bigr)$
+			\Comment{keep the fitted levels, open level $i$}
+			\State $\hat\theta^{(\le i)} \gets
+				\Call{Descend}{\ell(Y, \theta \mid t),\ \theta_{\mathrm{start}}}$
+			\Comment{all levels up to $i$ move}
+			\EndFor
+			\State \Return $\hat\theta^{(\le L)}$
+		\end{algorithmic}}
+\end{algorithm}
+
+\begin{theorem}[\Fit]\label{thm:fit}
+	Under \cref{ass:start}, a call
+	$\Fit(\nll(\data, \,\cdot \mid t), \theta_{\mathrm{start}})$ (\Cref{alg:fit})
+	\begin{enumerate}[label=(\roman*)]
+		\item \emph{(cost)} takes $T_{\Descend}(i) = S \cdot T_{\mathrm{step}}(i)$ operations;
+		\item \emph{(error)} returns $\hat \theta$ with
+		      $\nll(\data, \theta \mid t) - \min \nll \;\le\; \varepsilon_{\mathrm{opt}}(S) + \varepsilon_{\mathrm{beam}}$.
+	\end{enumerate}
+\end{theorem}
+
+
+
+% approximate objective; put in commands.tex
+
+\begin{algorithm}[t]
+	\floatconts
+	{alg:descend}
+	{\caption{\textsc{Descend}: preconditioned descent on the approximate objective}}
+	{\begin{algorithmic}[1]
+			\Require objective $\nll(\data, \,\cdot \mid t)$ and its approximation $\anll \approx \nll$;
+			start $\theta_{\mathrm{start}}$; metric $G_t(\theta) \succ 0$; number of steps $\nsteps$
+			\Ensure a parameter with the same levels as $\theta_{\mathrm{start}}$
+			\Function{Descend}{$\nll(\data, \,\cdot \mid t),\ \theta_{\mathrm{start}}$}
+			\State $\theta \gets \theta_{\mathrm{start}}$
+			\For{$\nsteps$ steps}
+			\State $\theta \gets \theta - G_t(\theta)^{-1}\, \nabla_{\theta}\, \anll(\data, \theta \mid t)$
+			\Comment{descent step in the metric $G_t$}
+			\EndFor
+			\State \Return $\theta$
+			\EndFunction
+		\end{algorithmic}}
+\end{algorithm}
+
+
+\begin{proposition}[\textsc{Descend}]\label{prop:descend}
+	Under \cref{ass:start}, a call
+	$\Descend(\nll(\data, \,\cdot \mid t), \theta_{\mathrm{start}})$ at stage $i$
+	\begin{enumerate}[label=(\roman*)]
+		\item \emph{(cost)} takes $T_{\Descend}(i) = S \cdot T_{\mathrm{step}}(i)$ operations;
+		\item \emph{(error)} returns $\theta$ with
+		      $\nll(\data, \theta \mid t) - \min \nll \;\le\; \varepsilon_{\mathrm{opt}}(S) + \varepsilon_{\mathrm{beam}}$.
+	\end{enumerate}
+\end{proposition}
+
+
+
+
+
+
+\newpage
+
+\section{Experiments [1p]}
+
+
+\section{Comparison to deep learning practice [1p]}
+
+%------------------------------------------------------------------------------
+\section{Conclusions [0.5p]}
+\label{sec:conclusion}
+
+Summarize and point to future work.
+
+%------------------------------------------------------------------------------
+\bibliography{references}
+
+%------------------------------------------------------------------------------
+\appendix
+\section{Deferred Proofs}
+\label{app:proofs}
+
+%------------------------------------------------------------------------------
+% \printbibliography
+
+\end{document}

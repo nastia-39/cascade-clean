@@ -22,6 +22,7 @@ import math
 import time
 from typing import Any
 
+from .frames import TREE_NODES
 from .labels import method_label, scene_label, varying
 from .store import Store
 
@@ -1057,6 +1058,28 @@ PAGE_SIZE = 25  # runs per index page by default (the page's PAGE_SIZES offers t
 LAYOUT_KEY = "index.columns"  # what the store keeps the index's {order, widths} under
 STRIDES = (1, 2, 5, 10, 20, 50, 100)  # the animation's stride choices (in step with the JS)
 MAX_FRAMES = 400  # the animation starts at the stride that loads at most about this many
+MAX_NODES = 1_000_000  # … and at most about this many nodes of their trees, all frames together
+
+
+def tree_nodes(params: dict[str, Any]) -> int:
+    """The nodes of the tree of one frame of a fit of ``params`` (``frames.Tree``): at every
+    level its prefixes, no more than the data and than the tree keeps.  Nothing where the fit
+    does not say how many atoms a level has."""
+    atoms, levels, data = params.get("atoms"), params.get("levels"), params.get("n")
+    if not (isinstance(atoms, int) and isinstance(levels, int) and isinstance(data, int)):
+        return 0
+    most = max(1, min(TREE_NODES, data))
+    return sum(min(most, atoms**depth) for depth in range(1, levels + 1))
+
+
+def first_stride(kept: int, params: dict[str, Any]) -> int:
+    """The stride the animation of ``kept`` frames starts at: the least that loads no more
+    than ``MAX_FRAMES`` frames and ``MAX_NODES`` nodes of their trees."""
+    nodes = tree_nodes(params)
+    fits = (s for s in STRIDES if s * MAX_FRAMES >= kept and s * MAX_NODES >= kept * nodes)
+    return next(fits, STRIDES[-1])
+
+
 PER_DIM = ("train", "eval", "target", "last_train", "last_eval")
 
 # The flags of ``fit.py`` grouped by what each one sets, shown under the group's own names (the
@@ -1622,7 +1645,7 @@ class Pages:
         title = html.escape(run["name"]) if run["name"] else f"Run {eid}"
         scene, method = scene_label(params), method_label(params)
         kept = sum(1 for row in self.store.snapshots(run_id) if row["seq"] >= 0)
-        stride = next((s for s in STRIDES if s * MAX_FRAMES >= kept), STRIDES[-1])
+        stride = first_stride(kept, params)
         body = (
             "<a class='back' href='/'>← All runs</a>"
             f"<div class='head'><h1>{title}</h1>{status_pill(run['status'])}"

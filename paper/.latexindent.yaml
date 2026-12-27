@@ -1,0 +1,46 @@
+# latexindent configuration for paper/
+# Applied via "-l=%DIR%/.latexindent.yaml" in ../.vscode/settings.json
+
+defaultIndent: "  "
+
+# Environments that should NOT get an extra level of indentation.
+noAdditionalIndent:
+  document: 1
+  displaymath: 1
+  equation: 1
+  equation*: 1
+  align: 1
+  align*: 1
+  aligned: 1
+  gather: 1
+  gather*: 1
+  cases: 1
+  array: 1
+  bmatrix: 1
+  pmatrix: 1
+
+# Theorem-like environments from macros.tex: indent their bodies normally.
+indentRules:
+  theorem: "  "
+  lemma: "  "
+  proposition: "  "
+  corollary: "  "
+  definition: "  "
+  remark: "  "
+  assumption: "  "
+  proof: "  "
+
+# ---------------------------------------------------------------------------
+# Text wrapping is OFF. latexindent only reflows when invoked with "-m", and
+# reflowing display math tends to mangle hand-aligned align/split blocks.
+# To turn it on: add "-m" to latex-workshop.latexindent.args, then uncomment
+# the block below.
+# ---------------------------------------------------------------------------
+# modifyLineBreaks:
+#   textWrapOptions:
+#     columns: 80
+#     huge: overflow          # never break a long unbreakable token (e.g. a URL)
+#     blocksFollow:
+#       everything: 0
+#       par: 1
+#       blankLine: 1

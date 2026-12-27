@@ -1,18 +1,27 @@
 """A fit of a drawn scene:
 
-    python -m dyadic --name "why" --k 20 --d 10
+    python -m dyadic --name "why" --k 20 --d 10 --levels 3 --stages 3
 
-draws a truth and its data (``dyadic.scene.target``), starts the particles of the level 0
-(``dyadic.scene.start``), takes steps until the fit is over (``dyadic.fit.loop``), and keeps
-a row every so many steps with how far the fit then is from the truth
-(``dyadic.scene.score``), in the store the board reads or in a folder (``dyadic.record``).
+draws a truth from the prior and its data (``dyadic.scene.target``), fits a cascade to them a
+level at a time, and keeps a row every so many steps with how far the fit then is from the
+truth (``dyadic.scene.score``), in the store the board reads or in a folder
+(``dyadic.record``).
 
-**Level by level.**  With ``--stages`` above 1 the fit goes on once the level 0 is over: the
-maps of the level 1 are begun (``Maps.drawn``), and steps are taken on both levels
-(``dyadic.em.paths``, ``dyadic.em.blocks``) until that fit is over too; then the level 2,
-and so on.  Every level of the fit before stays as it ended and keeps moving.  With
-``--theta2`` the kernel of every fit and the priors come of the lengths of the data
-(``dyadic.given``).  ``--levels`` draws a truth of several levels.
+**Level by level.**  The fit begins as the cascade of no level.  The level 0 is opened at a
+draw of atoms of one mass, every coefficient ``N(0, 1)`` (``Level.drawn``), and steps are taken
+(``dyadic.em.paths``, ``dyadic.em.blocks``) until that fit is over (``dyadic.fit.loop``);
+then, with ``--stages`` above 1, the level 1 is opened and steps are taken on both, and so
+on.  Every level of the fit before stays as it ended and keeps moving.  The fit of the levels
+``0 … i`` is under its own kernel (``dyadic.given``), wide enough for the level ``i`` to be
+seen and the level after it not.
+``--levels`` says how many levels the truth has.
+
+**After the last level.**  With ``--after`` above 0 the fit goes on once its last level is
+settled: no level is opened, and steps are taken on every level under the kernel a level
+more would have had, a quarter of the one before or near it, as many times as ``--after``
+says.  The kernel of a level's own fit is wide, and under it the prior holds the
+coefficients of the level short of what the data say; the levels before the last are let go
+by the fits of the levels after them, and the last by these.
 """
 
 from __future__ import annotations
@@ -25,21 +34,17 @@ from pathlib import Path
 import jax
 
 from cascade.record.store import Store
-from dyadic.data import Batches
 from dyadic.em.blocks import Blocks
-from dyadic.em.expectation import Direct
-from dyadic.em.objective import Objective
-from dyadic.em.paths import Chosen
-from dyadic.em.step import Step, Told
+from dyadic.em.paths import Chosen, PathMoments
+from dyadic.em.step import Step
 from dyadic.fit.loop import Fit, Kept
 from dyadic.fit.settled import Settled
 from dyadic.given import Given
 from dyadic.model.cascade import Cascade
-from dyadic.model.maps import Maps
-from dyadic.model.particles import Particles
+from dyadic.model.level import Level
 from dyadic.numbers import real
 from dyadic.record import Lines, Recorder, Row, Stored
-from dyadic.scene.score import Arrived, Recovery, Score
+from dyadic.scene.score import Arrived, Score
 from dyadic.scene.target import Scene
 from dyadic.settings import Settings
 
@@ -53,12 +58,22 @@ def recorder(settings: Settings, scene: Scene, given: Given) -> Recorder:
     return Lines.opened(folder, {**settings.told, **given.told})
 
 
-def followed[P: (Particles, Cascade), M: Told](
-    fit: Fit[P, M], start: P, told: Callable[[Kept[P]], Row], record: Recorder, last: bool
-) -> Kept[P]:
+def followed(
+    fit: Fit[Cascade, PathMoments],
+    start: Cascade,
+    told: Callable[[Kept[Cascade]], Row],
+    record: Recorder,
+    last: bool,
+) -> Kept[Cascade]:
     """The fit ``fit`` from ``start`` to its end, every step that is kept told by ``told``
     and kept in ``record``; the fit is the last of the run where ``last``.  The step it
-    ended at."""
+    ended at.
+
+    The start is kept first, as the step 0 of the fit: the draw the level is begun at, with
+    what a step finds there."""
+    begun = Kept(0, start, fit.step.found(start), False, False)
+    record.row(row := told(begun), start)
+    print(json.dumps(row.told), flush=True)
     for kept in fit.kept(start):
         row = told(kept)
         record.row(row, kept.particles)
@@ -71,38 +86,35 @@ def followed[P: (Particles, Cascade), M: Told](
     raise RuntimeError("a fit ends at a step that is over")
 
 
-def rule(settings: Settings) -> Settled:
-    """When a fit of ``settings`` is over."""
-    return Settled(settings.window, settings.fall, settings.most)
-
-
-def deeper(
+def staged(
     settings: Settings,
     scene: Scene,
     given: Given,
     record: Recorder,
     at: Cascade,
     taken: int,
+    stage: int,
 ) -> tuple[Cascade, int]:
-    """The cascade ``at`` with one level more, fitted until that fit is over: the maps of
-    the level are begun at a draw, and every level moves.  ``taken`` are the steps of the
-    fits before; the cascade it ended at, and the steps taken by then."""
-    level, count, budget, wide = at.depth + 1, settings.count, settings.budget, settings.d
-    kernels = given.kernels[: level + 1]
+    """The fit of the stage ``stage`` from ``at``, until it is over.  A stage that has a
+    level of its own opens it at a draw of the prior; one after the last level opens none
+    and goes on from ``at`` under the kernel of the stage.  Every level moves.  ``taken``
+    are the steps of the fits before; the cascade it ended at, and the steps taken by then."""
+    count, budget = settings.count, settings.budget
+    of_logits, of_moves = at.of_logits, at.of_moves
+    opens = stage < settings.stages
+    level = stage if opens else settings.stages - 1
+    kernels = (*given.kernels[:level], given.kernels[stage])
     kernel = kernels[-1]
     key = jax.random.fold_in(jax.random.key(settings.start_seed), level)
+    seen = Chosen.within(scene.data, kernels, settings.prefixes, count, of_logits, of_moves, budget)
     fit = Fit(
-        Step(
-            Chosen.within(scene.data, kernels, settings.prefixes, count, budget),
-            Blocks(kernel, given.of_shifts, given.of_maps),
-            real(settings.pace),
-        ),
-        rule(settings),
+        Step(seen, Blocks(real(settings.concentration)), real(settings.pace)),
+        Settled(settings.window, settings.fall, settings.most, settings.still * settings.n),
         settings.every,
     )
-    through = Score.through(scene, kernels, settings.prefixes, count, budget)
-    arrived = Arrived.of(scene, kernels, settings.prefixes, count, budget)
-    entropy, variance = kernel.entropy(wide), float(kernel.variance)
+    through = Score.through(scene, kernels, settings.prefixes, count, of_logits, of_moves, budget)
+    arrived = Arrived.of(scene, kernels, settings.prefixes, count, of_logits, of_moves, budget)
+    entropy, variance = kernel.entropy(settings.d), float(kernel.variance)
 
     def told(kept: Kept[Cascade]) -> Row:
         return Row(
@@ -113,18 +125,17 @@ def deeper(
             through.nll(kept.particles),
             through.truth,
             int(arrived.found(kept.particles)),
-            float(kept.particles.shifts.effective),
             level,
-            float(kept.particles.maps[-1].effective),
         )
 
-    start = at.opened(Maps.drawn(key, count, wide))
-    last = followed(fit, start, told, record, level == settings.stages - 1)
+    start = at.opened(Level.drawn(key, count, of_logits, of_moves)) if opens else at
+    last = followed(fit, start, told, record, stage == settings.stages + settings.after - 1)
     return last.particles, taken + last.step
 
 
 def main() -> None:
     settings = Settings.parsed()
+    of_logits, of_moves = settings.of_logits, settings.of_moves
     scene = Scene.drawn(
         jax.random.key(settings.seed),
         settings.k,
@@ -133,42 +144,15 @@ def main() -> None:
         settings.held,
         settings.sigma,
         settings.levels,
+        of_logits,
+        of_moves,
     )
-    given = Given.of(settings, scene)
-    count, budget, kernel = settings.count, settings.budget, given.kernels[0]
-    entropy, variance = kernel.entropy(settings.d), float(kernel.variance)
-
-    start = given.begins(jax.random.key(settings.start_seed), count, scene)
-    flat = Fit(
-        Step(
-            Direct(Batches.within(scene.data, count, budget), kernel),
-            Objective(kernel, given.of_shifts),
-            real(settings.pace),
-        ),
-        rule(settings),
-        settings.every,
-    )
-    score = Score.of(scene, kernel, count, budget)
-    recovery = Recovery.of(scene, count, budget)
-
-    def told(kept: Kept[Particles]) -> Row:
-        return Row(
-            kept.step,
-            variance,
-            entropy - float(kept.info.excess),
-            float(kept.info.potential),
-            score.nll(kept.particles),
-            score.truth,
-            int(recovery.found(kept.particles)),
-            float(kept.particles.effective),
-        )
-
+    given = Given.of(settings)
     with recorder(settings, scene, given) as record:
         print(json.dumps({"given": given.told}), flush=True)
-        first = followed(flat, start, told, record, settings.stages == 1)
-        at, taken = Cascade(first.particles), first.step
-        while at.depth < settings.stages - 1:
-            at, taken = deeper(settings, scene, given, record, at, taken)
+        at, taken = Cascade.none(of_logits, of_moves), 0
+        for stage in range(settings.stages + settings.after):
+            at, taken = staged(settings, scene, given, record, at, taken, stage)
 
 
 if __name__ == "__main__":

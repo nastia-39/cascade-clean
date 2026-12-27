@@ -1,22 +1,19 @@
 """One step of a fit, whole:
 
     the E-step     the moments of the atoms at the point     ``Step.expectation``
-    the M-step     the atoms that are best for them          ``Aim.best``
+    the aim        where a whole step takes them             ``Aim.best``
 
-and the atoms go the part ``c`` of the way from the point to the best, along the straight
-line in their coordinates, what an atom is and the logit of its weight:
+and the atoms go the part ``c`` of the way from the point to there, along the straight line
+in their coordinates:
 
-    x_j  ←  x_j + c (x*_j − x_j)
-    z_j  ←  z_j + c (z*_j − z_j)        the weights:  w_j  ←  w_j (w*_j / w_j)^c  over their sum
+    θ  ←  θ + c (θ* − θ)
 
-For a fit of one level (``dyadic.em.objective``) it is at ``c = 1`` a step of EM, whole, and
-for every ``c`` from 0 to 1 the potential does not rise.  For a fit of two levels the best is
-that of every atom apart (``dyadic.em.blocks``).  The time ``c`` is fixed: no search along the
-way, no memory of earlier steps.  A step knows nothing of when a fit is over; what it did is
-told in ``StepInfo`` for whoever decides that (``dyadic.fit.settled``).
+For a cascade (``dyadic.em.blocks``) ``θ*`` is every atom moved by its own block.  The time
+``c`` is fixed: no search along the way, no memory of earlier steps.  A step knows nothing of
+when a fit is over; what it did is told in ``StepInfo`` for whoever decides that
+(``dyadic.fit.settled``).
 
-A step takes any point that has a way toward another (``Point``): the particles of one level,
-the cascade of two.
+A step takes any point that has a way toward another (``Point``).
 """
 
 from __future__ import annotations
@@ -26,6 +23,8 @@ from typing import Protocol, Self
 
 import equinox as eqx
 from jaxtyping import Array, Float, Int
+
+from dyadic.numbers import zeros
 
 __all__ = ["Aim", "Point", "Step", "StepInfo", "Told"]
 
@@ -61,7 +60,12 @@ class Aim[P, M](Protocol):
         ...
 
     def best(self, at: P, moments: M, /) -> P:
-        """The M-step from ``at``."""
+        """Where a whole step from ``at`` ends."""
+        ...
+
+    def moved(self, at: P, after: P, moments: M, /) -> Float[Array, ""]:
+        """The mass that went from an atom to another between ``at`` and ``after``, in
+        data."""
         ...
 
 
@@ -69,10 +73,13 @@ class StepInfo(eqx.Module):
     """What a step found at the point it was taken from."""
 
     potential: Float[Array, ""]
-    """``F`` there, up to a constant of the fit (``Objective.potential``)."""
+    """``F`` there, up to a constant of the fit (``Aim.potential``)."""
     excess: Float[Array, ""]
     """``log q(y) + H`` a datum there, the mean over the data: the log-likelihood in excess
     of the entropy of the kernel (``dyadic.model.kernel``)."""
+    moved: Float[Array, ""]
+    """The mass the step took from an atom to another, in data (``Aim.moved``); nothing
+    where no step was taken."""
 
 
 class Step[P: Point, M: Told](eqx.Module):
@@ -86,5 +93,16 @@ class Step[P: Point, M: Told](eqx.Module):
     def __call__(self, at: P) -> tuple[P, StepInfo]:
         """The point after one step from ``at``, and what the step found there."""
         moments = self.expectation(at)
-        info = StepInfo(self.objective.potential(at, moments), moments.excess / moments.count)
-        return at.toward(self.objective.best(at, moments), self.pace), info
+        after = at.toward(self.objective.best(at, moments), self.pace)
+        return after, self.told(at, moments, self.objective.moved(at, after, moments))
+
+    def told(self, at: P, moments: M, moved: Float[Array, ""]) -> StepInfo:
+        """What the moments ``moments`` at ``at`` tell of the fit there, and of a step that
+        moved the mass ``moved``."""
+        potential = self.objective.potential(at, moments)
+        return StepInfo(potential, moments.excess / moments.count, moved)
+
+    @eqx.filter_jit
+    def found(self, at: P) -> StepInfo:
+        """What a step from ``at`` would find there, no step taken: the fit as it is begun."""
+        return self.told(at, self.expectation(at), zeros())

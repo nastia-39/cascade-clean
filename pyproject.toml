@@ -35,6 +35,8 @@ addopts = "-q"
 [tool.ruff]
 line-length = 100
 target-version = "py315"
+# An earlier script, kept beside the package and not part of it.
+extend-exclude = ["cascade/run.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
@@ -53,6 +55,7 @@ known-first-party = ["cascade", "dyadic"]
 # Every file of the package is held to strict.
 [tool.pyright]
 include = ["cascade", "dyadic"]
+exclude = ["cascade/run.py", "**/__pycache__", "**/node_modules", "**/.*"]
 venvPath = "."
 venv = ".venv"
 pythonVersion = "3.15"

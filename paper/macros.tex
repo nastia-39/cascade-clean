@@ -1,0 +1,98 @@
+%==============================================================================
+% macros.tex --- theorem-like environments and structural macros
+% Loaded by main.tex via \input. For the COLT (jmlr) class with its cleveref option.
+%==============================================================================
+
+% %--- Theorem environments (shared "plain" counter) ----------------------------
+% \theoremstyle{plain}
+% \newtheorem{theorem}{Theorem}[section]
+% \newtheorem{lemma}[theorem]{Lemma}
+% \newtheorem{proposition}[theorem]{Proposition}
+% \newtheorem{corollary}[theorem]{Corollary}
+% \newtheorem{conjecture}[theorem]{Conjecture}
+% \newtheorem{claim}[theorem]{Claim}
+
+% \theoremstyle{definition}
+% \newtheorem{definition}[theorem]{Definition}
+% \newtheorem{assumption}[theorem]{Assumption}
+% \newtheorem{example}[theorem]{Example}
+% \newtheorem{problem}[theorem]{Problem}
+
+% \theoremstyle{remark}
+% \newtheorem{remark}[theorem]{Remark}
+% \newtheorem{observation}[theorem]{Observation}
+%--- Theorem environments ------------------------------------------------------
+% The class defines theorem, lemma, proposition, corollary, conjecture, definition,
+% example, remark and proof. The ones below are added in the class's own pattern.
+\newcommand{\extratheorem}[2]{%
+  \newaliascnt{#1}{theorem}%
+  \newtheorem{#1}[#1]{#2}%
+  \aliascntresetthe{#1}%
+  \crefname{#1}{#2}{#2s}%
+}
+\extratheorem{claim}{Claim}
+\extratheorem{assumption}{Assumption}
+\extratheorem{problem}{Problem}
+\extratheorem{observation}{Observation}
+
+%--- cleveref names: capitalized, as the class sets them in lower case ---------
+\crefname{theorem}{Theorem}{Theorems}
+\crefname{lemma}{Lemma}{Lemmas}
+\crefname{proposition}{Proposition}{Propositions}
+\crefname{corollary}{Corollary}{Corollaries}
+\crefname{conjecture}{Conjecture}{Conjectures}
+\crefname{definition}{Definition}{Definitions}
+\crefname{remark}{Remark}{Remarks}
+\crefname{example}{Example}{Examples}
+\crefname{section}{Section}{Sections}
+\crefname{equation}{Equation}{Equations}
+\crefname{figure}{Figure}{Figures}
+\crefname{algocf}{Algorithm}{Algorithms}
+\crefname{algorithm}{Algorithm}{Algorithms}   % the type cleveref gives the class's algorithm float
+
+% Proof of a named statement, e.g. \begin{proofof}{\cref{thm:main}} ...
+\newenvironment{proofof}[1]{%
+  \par\noindent{\bfseries\upshape Proof of #1\ }%
+}{\jmlrQED}
+
+% Unnumbered variants
+\newtheorem*{theorem*}{Theorem}
+\newtheorem*{lemma*}{Lemma}
+\newtheorem*{remark*}{Remark}
+
+%--- cleveref names for custom environments -----------------------------------
+\crefname{assumption}{Assumption}{Assumptions}
+\Crefname{assumption}{Assumption}{Assumptions}
+
+%--- Proof tweaks: end-of-proof box -------------------------------------------
+% \renewcommand{\qedsymbol}{$\blacksquare$}
+
+% Proof of a named statement, e.g. \begin{proofof}{\cref{thm:main}} ...
+% \newenvironment{proofof}[1]{%
+%   \begin{proof}[Proof of #1]%
+%     }{%
+%   \end{proof}%
+% }
+
+%--- Common case/enumeration helpers ------------------------------------------
+% Inline numbered list: \begin{enumerate*} ... (needs enumitem, loaded in main)
+% Compact lists by default:
+\setlist[enumerate]{itemsep=2pt,topsep=4pt}
+\setlist[itemize]{itemsep=2pt,topsep=4pt}
+
+%--- Editorial notes (toggle \draftmode in main.tex to show/hide) -------------
+\newif\ifdraftmode
+\draftmodetrue   % set \draftmodefalse for camera-ready
+\ifdraftmode
+  \renewcommand{\todo}[1]{\textcolor{red}{[\textbf{TODO:} #1]}}   % the class defines \todo
+  \newcommand{\note}[1]{\textcolor{blue}{[\textbf{NOTE:} #1]}}
+\else
+  \renewcommand{\todo}[1]{}
+  \newcommand{\note}[1]{}
+\fi
+\newcommand{\scalarfield}{f}
+\newcommand{\vecfield}{v}
+\newcommand{\logit}{z}
+
+
+\newcommand{\deff}{d_{\mathrm{eff}}}

@@ -12,7 +12,6 @@ from dyadic.data import TABLES, Batches
 from dyadic.em.expectation import Direct
 from dyadic.model.particles import Particles
 from dyadic.numbers import zeros
-from dyadic.scene.start import Normal
 from dyadic.scene.target import Scene
 from dyadic.tests.conftest import log_shares, mean_held
 
@@ -34,7 +33,7 @@ def test_batches_fit_a_budget(scene: Scene) -> None:
 
 @pytest.mark.parametrize("size", [1, 7, 64, 399])
 def test_moments_are_the_same_in_batches(scene: Scene, size: int) -> None:
-    at = Normal()(jax.random.key(0), 9, scene)
+    at = Particles.even(jax.random.normal(jax.random.key(0), (9, 4), jnp.float32))
     kernel = scene.target.kernel
     whole = Direct(Batches.cut(scene.data, 400), kernel)(at)
     parts = Direct(Batches.cut(scene.data, size), kernel)(at)
@@ -46,7 +45,7 @@ def test_moments_are_the_same_in_batches(scene: Scene, size: int) -> None:
 
 def test_moments_are_those_of_the_shares(scene: Scene) -> None:
     """Against the sums written out in double precision."""
-    at = Normal()(jax.random.key(1), 9, scene)
+    at = Particles.even(jax.random.normal(jax.random.key(1), (9, 4), jnp.float32))
     kernel = scene.target.kernel
     moments = Direct(Batches.cut(scene.data, 150), kernel)(at)
     y, x = np.asarray(scene.data, np.float64), np.asarray(at.positions, np.float64)

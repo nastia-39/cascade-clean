@@ -2,18 +2,16 @@
 
     Score       the divergence of the truth from the fit, ``KL(truth ‖ fit)``, as the mean over
                 the held-out data of ``log p(y) − log q(y)``: nats a datum
-    Recovery    how many means of the truth the particles of a fit of one level have found
-    Arrived     how many the paths of a fit of several levels have
+    Arrived     how many endpoints of the truth the paths of a fit have found
 
-The first is the measure of a fit.  The others are readings of it: a mean is found where a
-particle that weighs a datum at least, ``w ≥ 1/N``, is within ``σ √D`` of it, the distance a
-datum is from its own mean; for a cascade, where the paths that end within that of it weigh
-a datum at least together, as two atoms of a level at one place make two paths of one
-endpoint.  That rule is chosen, not derived.
+The first is the measure of a fit.  The other is a reading of it: an endpoint of the truth is
+found where the paths of the fit that end within ``σ √D`` of it, the distance a datum is from
+the endpoint it was drawn about, weigh a datum at least together, ``w ≥ 1/N``: two atoms of a
+level at one place make two paths of one endpoint.  That rule is chosen, not derived.
 
 A cascade is scored through the prefixes taken for every held-out datum, as it is fitted
 (``dyadic.em.paths``): its ``log q`` is then no more than the cascade's own, and the
-divergence told no less.
+divergence told no less.  The truth is scored as the mixture of all its endpoints.
 """
 
 from __future__ import annotations
@@ -32,13 +30,13 @@ from dyadic.em import paths
 from dyadic.em.expectation import Direct
 from dyadic.em.paths import Chosen
 from dyadic.em.step import Told
+from dyadic.model.basis import Basis
 from dyadic.model.cascade import Cascade, scale
-from dyadic.model.kernel import Gaussian, squared_distances
-from dyadic.model.particles import Particles
+from dyadic.model.kernel import Gaussian
 from dyadic.numbers import real, whole
 from dyadic.scene.target import Scene
 
-__all__ = ["Arrived", "Recovery", "Score"]
+__all__ = ["Arrived", "Score"]
 
 
 def log_density(moments: Told, entropy: float) -> float:
@@ -66,20 +64,20 @@ class Score[P]:
     """``−log p(y)`` a held-out datum under the truth, the mean over them."""
 
     @staticmethod
-    def of(scene: Scene, kernel: Gaussian, particles: int, budget: float) -> Score[Particles]:
-        """For fits of ``particles`` particles under ``kernel``, with tables within
-        ``budget`` bytes."""
-        seen = Direct(Batches.within(scene.held, particles, budget), kernel)
-        return Score(seen, kernel.entropy(scene.held.shape[1]), truth_of(scene, budget))
-
-    @staticmethod
     def through(
-        scene: Scene, kernels: tuple[Gaussian, ...], prefixes: int, maps: int, budget: float
+        scene: Scene,
+        kernels: tuple[Gaussian, ...],
+        prefixes: int,
+        atoms: int,
+        of_logits: Basis,
+        of_moves: Basis,
+        budget: float,
     ) -> Score[Cascade]:
-        """For cascades of ``maps`` maps a level under the kernels ``kernels``, one for
-        every level and the last that of the fit, through ``prefixes`` prefixes a datum,
-        with tables within ``budget`` bytes."""
-        seen = Chosen.within(scene.held, kernels, prefixes, maps, budget)
+        """For cascades of ``atoms`` atoms a level on the features ``of_logits`` and
+        ``of_moves`` under the kernels ``kernels``, one for every level and the last that of
+        the fit, through ``prefixes`` prefixes a datum, with tables within ``budget``
+        bytes."""
+        seen = Chosen.within(scene.held, kernels, prefixes, atoms, of_logits, of_moves, budget)
         return Score(seen, kernels[-1].entropy(scene.held.shape[1]), truth_of(scene, budget))
 
     def nll(self, at: P) -> float:
@@ -91,60 +89,37 @@ class Score[P]:
         return self.nll(at) - self.truth
 
 
-class Recovery(eqx.Module):
-    """How many means of a truth a fit of one level has found (the top of this file)."""
-
-    means: Batches
-    """The means of the truth."""
-    reach: Float[Array, ""]
-    """``σ² D``: the square of how near a particle is to be."""
-    least: Float[Array, ""]
-    """``1/N``: what a particle is to weigh."""
-
-    @classmethod
-    def of(cls, scene: Scene, particles: int, budget: float) -> Recovery:
-        """For fits of ``particles`` particles, with tables within ``budget`` bytes."""
-        target, (count, dimension) = scene.target, scene.data.shape
-        return cls(
-            Batches.within(target.particles.positions, particles, budget),
-            target.kernel.variance * dimension,
-            real(1.0 / count),
-        )
-
-    @eqx.filter_jit
-    def found(self, at: Particles) -> Int[Array, ""]:
-        """The means the particles ``at`` have found."""
-        weighty = at.weights >= self.least
-
-        def of(batch: Float[Array, "B D"]) -> Int[Array, ""]:
-            apart = jnp.where(weighty, squared_distances(batch, at.positions), jnp.inf)
-            return jnp.sum(jnp.min(apart, axis=1) <= self.reach, dtype=jnp.int32)
-
-        return self.means.summed(of, whole(0))
-
-
 class Arrived(eqx.Module):
-    """How many means of a truth the paths of a cascade have found (the top of this file):
-    for every mean, the paths through the prefixes taken for it as for a datum."""
+    """How many endpoints of a truth the paths of a cascade have found (the top of this
+    file): for every endpoint, the paths through the prefixes taken for it as for a datum."""
 
     means: Batches
-    """The means of the truth: its endpoints."""
+    """The endpoints of the truth."""
     near: Float[Array, ""]
     """``σ² D``: the square of how near a path is to end."""
     least: Float[Array, ""]
-    """``log (1/N)``: what the paths that end at a mean are to weigh, in logarithms."""
+    """``log (1/N)``: what the paths that end at an endpoint are to weigh, in logarithms."""
     kernels: tuple[Gaussian, ...]
-    """Of every level: those the prefixes of a mean are found under."""
+    """Of every level: those the prefixes of an endpoint are found under."""
     prefixes: int
 
     @classmethod
     def of(
-        cls, scene: Scene, kernels: tuple[Gaussian, ...], prefixes: int, maps: int, budget: float
+        cls,
+        scene: Scene,
+        kernels: tuple[Gaussian, ...],
+        prefixes: int,
+        atoms: int,
+        of_logits: Basis,
+        of_moves: Basis,
+        budget: float,
     ) -> Arrived:
-        """For cascades of ``maps`` maps a level under ``kernels``, through ``prefixes``
-        prefixes a mean, with tables within ``budget`` bytes."""
+        """For cascades of ``atoms`` atoms a level on the features ``of_logits`` and
+        ``of_moves`` under ``kernels``, through ``prefixes`` prefixes an endpoint, with
+        tables within ``budget`` bytes."""
         target, (count, dimension) = scene.target, scene.data.shape
-        seen = Chosen.within(target.particles.positions, kernels, prefixes, maps, budget)
+        ends = target.particles.positions
+        seen = Chosen.within(ends, kernels, prefixes, atoms, of_logits, of_moves, budget)
         return cls(
             seen.data,
             target.kernel.variance * dimension,
@@ -155,13 +130,15 @@ class Arrived(eqx.Module):
 
     @eqx.filter_jit
     def found(self, at: Cascade) -> Int[Array, ""]:
-        """The means the paths of ``at`` have found."""
-        last, step = at.maps[-1], scale(at.depth)
+        """The endpoints the paths of ``at`` have found."""
+        last, step = at.levels[-1], scale(at.depth - 1)
 
         def of(batch: Float[Array, "B D"]) -> Int[Array, ""]:
             beam = paths.reach(at, self.kernels, self.prefixes, batch)
-            away = paths.apart(batch, beam.states[-1], last.matrices, step)
-            weights = beam.logs[:, :, None] + last.log_weights
+            _, states, logs = paths.followed(at, beam, batch.shape[0])
+            seen = paths.read(at, at.depth - 1, states)
+            away = paths.apart(batch, states, seen.moving, last.moves, step)
+            weights = logs[:, :, None] + seen.logs
             together = jax.nn.logsumexp(
                 jnp.where(away <= self.near, weights, -jnp.inf), axis=(1, 2)
             )

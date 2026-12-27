@@ -1,0 +1,154 @@
+%==============================================================================
+% commands.tex --- notation: operators, sets, and shorthand commands
+% Loaded by main.tex via \input. Requires amsmath, amssymb, mathtools, bm.
+%==============================================================================
+
+%--- Number sets --------------------------------------------------------------
+% \ensuremath lets these be used in either text or math mode.
+\newcommand{\R}{\ensuremath{\mathbb{R}}}     % reals
+\newcommand{\C}{\ensuremath{\mathbb{C}}}     % complex
+\newcommand{\N}{\ensuremath{\mathbb{N}}}     % naturals
+\newcommand{\Z}{\ensuremath{\mathbb{Z}}}     % integers
+\newcommand{\Q}{\ensuremath{\mathbb{Q}}}     % rationals
+\newcommand{\F}{\ensuremath{\mathbb{F}}}     % a field
+\newcommand{\Sp}{\ensuremath{\mathbb{S}}}    % sphere / symmetric matrices
+\newcommand{\E}{\ensuremath{\mathbb{E}}}     % expectation
+\newcommand{\Prob}{\ensuremath{\mathbb{P}}}  % probability
+\renewcommand{\Pr}{\ensuremath{\mathbb{P}}}  % override TeX's \Pr
+
+%--- Common bold vectors/matrices (bm = math bold) ----------------------------
+% NOTE: \u \v \b \a are built-in LaTeX text-accent commands; we \renewcommand
+% them for use as math vectors. This disables those accents in TEXT mode
+% (e.g. \v{s} for a caron). Comment these out if you need the accents.
+\newcommand{\x}{\bm{x}}
+\newcommand{\y}{\bm{y}}
+\newcommand{\z}{\bm{z}}
+\renewcommand{\u}{\bm{u}}
+\renewcommand{\v}{\bm{v}}
+\newcommand{\w}{\bm{w}}
+\renewcommand{\b}{\bm{b}}
+\renewcommand{\a}{\bm{a}}
+\newcommand{\zero}{\bm{0}}
+\newcommand{\one}{\bm{1}}
+\newcommand{\A}{\bm{A}}
+\newcommand{\B}{\bm{B}}
+\newcommand{\M}{\bm{M}}
+\newcommand{\Id}{\bm{I}}           % identity matrix
+\newcommand{\mat}[1]{\bm{#1}}      % \mat{X} -> bold X
+
+%--- Calligraphic sets --------------------------------------------------------
+\newcommand{\cA}{\mathcal{A}}
+\newcommand{\cB}{\mathcal{B}}
+\newcommand{\cD}{\mathcal{D}}
+\newcommand{\cF}{\mathcal{F}}
+\newcommand{\cH}{\mathcal{H}}
+\newcommand{\cL}{\mathcal{L}}
+\newcommand{\cM}{\mathcal{M}}      % measures: \cM_+(Y) finite nonnegative measures
+\newcommand{\cN}{\mathcal{N}}      % Gaussian: \cN(\mu,\Sigma)
+\newcommand{\cO}{\mathcal{O}}      % big-O
+\newcommand{\cX}{\mathcal{X}}
+\newcommand{\cY}{\mathcal{Y}}
+
+%--- Delimiters that auto-size (mathtools \DeclarePairedDelimiter) -------------
+% Use the starred form for \left...\right sizing, e.g. \norm*{\frac{a}{b}}.
+\DeclarePairedDelimiter{\abs}{\lvert}{\rvert}
+\DeclarePairedDelimiter{\norm}{\lVert}{\rVert}
+\DeclarePairedDelimiter{\paren}{(}{)}
+\DeclarePairedDelimiter{\brackets}{[}{]}
+\DeclarePairedDelimiter{\braces}{\{}{\}}
+\DeclarePairedDelimiter{\ceil}{\lceil}{\rceil}
+\DeclarePairedDelimiter{\floor}{\lfloor}{\rfloor}
+\let\set\relax
+\DeclarePairedDelimiter{\set}{\{}{\}}
+\DeclarePairedDelimiterX{\inner}[2]{\langle}{\rangle}{#1,#2}   % \inner{u}{v}
+\DeclarePairedDelimiterX{\setcond}[2]{\{}{\}}{#1 \,\delimsize|\, #2} % {x | P}
+
+%--- Math operators (\operatorname with proper spacing) -----------------------
+\DeclareMathOperator{\tr}{tr}
+\DeclareMathOperator{\rank}{rank}
+\DeclareMathOperator{\diag}{diag}
+\DeclareMathOperator{\sign}{sign}
+\DeclareMathOperator{\supp}{supp}
+\DeclareMathOperator{\dom}{dom}
+\DeclareMathOperator{\spn}{span}
+\DeclareMathOperator{\range}{range}
+\DeclareMathOperator{\Var}{Var}
+\DeclareMathOperator{\Cov}{Cov}
+\DeclareMathOperator{\KL}{KL}
+\DeclareMathOperator*{\argmin}{arg\,min}
+\DeclareMathOperator*{\argmax}{arg\,max}
+\DeclareMathOperator*{\minimize}{minimize}
+\DeclareMathOperator*{\maximize}{maximize}
+\DeclareMathOperator*{\esssup}{ess\,sup}
+
+%--- Calculus & analysis shorthands -------------------------------------------
+\newcommand{\grad}{\nabla}
+\newcommand{\lap}{\Delta}
+\newcommand{\del}{\partial}
+% Total / partial derivatives: \dv{f}{x}, \pdv{f}{x}, \pdv[2]{f}{x}
+\newcommand{\dv}[3][]{\frac{\mathrm{d}^{#1} #2}{\mathrm{d} #3^{#1}}}
+\newcommand{\pdv}[3][]{\frac{\partial^{#1} #2}{\partial #3^{#1}}}
+\newcommand{\eval}[1]{\left.#1\right|}      % \eval{f(x)}_{x=0}
+\newcommand{\dd}{\,\mathrm{d}}              % differential: \int f \dd x
+
+%--- Probability / statistics -------------------------------------------------
+\newcommand{\given}{\,\vert\,}
+\newcommand{\indep}{\perp\!\!\!\perp}
+\newcommand{\iid}{\overset{\text{iid}}{\sim}}
+\newcommand{\dto}{\overset{d}{\to}}         % converges in distribution
+\newcommand{\pto}{\overset{p}{\to}}         % converges in probability
+\newcommand{\indicator}{\mathbf{1}}         % indicator function (package-free)
+
+%--- Misc convenience ---------------------------------------------------------
+\newcommand{\eps}{\varepsilon}
+\newcommand{\transpose}{^{\top}}            % \A\transpose
+\newcommand{\inv}{^{-1}}
+\newcommand{\defeq}{\vcentcolon=}           % := with aligned colon
+\newcommand{\eqdef}{=\vcentcolon}
+\newcommand{\st}{\quad\text{s.t.}\quad}     % subject to
+\newcommand{\ie}{i.e.,\ }
+\newcommand{\eg}{e.g.,\ }
+\newcommand{\wolog}{w.l.o.g.\ }   % \wlog is a built-in TeX primitive
+
+
+%---- Problem Specific
+\newcommand{\nbody}{N}
+\newcommand{\domain}{\R^d}
+\newcommand{\dualdomain}{D\domain}
+\newcommand{\sphere}{\mathbb{S}^{d-1}}
+\newcommand{\rmeasure}{Q}
+\newcommand{\wmeasure}{Q}
+\newcommand{\latent}{z}
+\newcommand{\weight}{w}
+\newcommand{\partition}{\mathcal{P}}
+\newcommand{\rules}{\Omega}
+\newcommand{\nll}{\ell}
+\newcommand{\lpath}{\pi}
+\newcommand{\latentpath}{\bm \latent}
+
+\newcommand{\leaf}{x}
+\newcommand{\noise}{\xi}
+
+%---- Estimation: measure-valued parameter, first variations, particles
+\newcommand{\pmeas}{\mathcal{P}}            % \pmeas(\sphere): probability measures
+\newcommand{\Qseq}{\boldsymbol{\rmeasure}}  % the parameter (Q_1,...,Q_t)
+\newcommand{\gauss}{\varphi}                % Gaussian density
+\newcommand{\post}{\Pi}                     % posterior path law \post^\leaf
+\newcommand{\resp}{\Gamma}                  % responsibility measure \resp^\leaf_s
+\newcommand{\profile}{g}                    % level profile \profile_s(\v)
+\newcommand{\tanproj}{P}                    % tangent projection I - v v^T
+\newcommand{\sgrad}{\grad^{\sphere}}        % Riemannian gradient on the sphere
+\newcommand{\fvar}[2]{\frac{\delta #1}{\delta #2}}   % first variation
+\newcommand{\pos}{V}                        % particle positions (implementation)
+\newcommand{\temp}{\tau}
+\DeclareMathOperator{\Lip}{Lip}
+\DeclareMathOperator{\Law}{Law}
+\DeclareMathOperator{\id}{id}
+
+\newcommand{\nfields}{N}
+\newcommand{\data}{Y}
+\newcommand{\anll}{\widetilde{\nll}}
+\newcommand{\nsteps}{S}
+\newcommand{\Descend}{\textup{\textsc{Descend}}}
+\newcommand{\Fit}{\textup{\textsc{Fit}}}
+\newcommand{\nparams}{P}

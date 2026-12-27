@@ -1,28 +1,27 @@
 """What is kept of a fit: a row for every step that is kept, and the atoms it ended at.
 
-A step is told as a ``Row`` of plain numbers, with the point after it: the particles of a fit
-of one level, or the cascade of a fit of several.  ``Recorder`` is all a fit asks of whatever
-keeps it, and there are two:
+A step is told as a ``Row`` of plain numbers, with the cascade after it.  ``Recorder`` is all
+a fit asks of whatever keeps it, and there are two:
 
     Stored    in the store the board reads (``cascade.record.store``: ``runs/runs.db`` and a
-              folder of arrays beside it): a fit of one level as a cascade of one level whose
-              atoms are the particles, a fit of several with every level
+              folder of arrays beside it), every level with every row
     Lines     in a folder of its own: ``settings.json``, a line of ``rows.jsonl`` for every
-              row, ``final.npz`` with the atoms it ended at, and ``ended.json``
+              row, ``final.npz`` with the coefficients it ended at, and ``ended.json``
 
-**What is alive.**  The store is told the atoms of every level of a row, and the board calls
-them alive: they are the atoms of some weight, not the slots.  The ``temperature`` of a run
-is the kernel its last fit is under, where the run ends.
+**An atom in the store** is its coordinates one after the other: the coefficients of the
+field of its logit, then those of the field of its move, ``(0, a_j, vec b_j)``,
+``1 + G + F D`` numbers, a coefficient ``(f, d)`` of the move at the place
+``1 + G + f D + d``.  The first is the coefficient of the feature of the degree 0 of the
+logit, which the field has not (``dyadic.model.level``): the mass of the atom stands for it
+and is kept as the weight of the atom, ``π_j``.  The
+scene is kept with the truth in the same coordinates, the scales ``2⁻ⁱ``, the group
+``fields``, and what the features are: ``length``, ``orders`` and ``logit_orders``.
 
-**A fit of several levels in the store** is kept the store's own way for a cascade of affine
-rules, ``x → x + s_l (b + A x)`` from the origin, an atom as ``(b, vec A)``: a shift is the
-atom ``(b, 0)`` of the scale 1, a map of the level ``l`` the atom ``(0, A)`` of the scale
-``2⁻ˡ``, which is the cascade of this package exactly.  The board asks every row and the
-truth for the same number of levels, so a level not yet opened, or one the truth or the fit
-has not, is kept as the one atom ``(0, 0)`` of weight 1: it moves no state, and the law is
-the same.  Every slot of a level is kept with every row, those of no weight too, so that an
-atom keeps its place from row to row; the board draws those of some weight.  The maps are
-also kept where the fit ends as ``maps_1``, ``map_weights_1`` and so on.
+The board asks every row and the truth for the same number of levels, so a level not yet
+opened, or one the truth or the fit has not, is kept as the one atom of no coefficient and
+of weight 1: it moves no state, and the law is the same.  Every atom of a level is kept with
+every row, at its own place.  The ``temperature`` of a run is the kernel its last fit is
+under, where the run ends.
 
 A recorder is opened for a fit and left when the fit is over (``with``): a fit that is left
 by an error is kept as failed.  ``Stored`` is the one place of this package that imports
@@ -45,7 +44,6 @@ import numpy.typing as npt
 from cascade.record.store import Store
 from dyadic.given import Given
 from dyadic.model.cascade import Cascade, scale
-from dyadic.model.particles import Particles
 from dyadic.scene.target import Scene
 from dyadic.settings import Settings
 
@@ -63,20 +61,15 @@ class Row:
     nll: float
     """``−log q(y)`` a datum on the data of the fit, at the point the step was taken from."""
     potential: float
-    """``F`` there, up to a constant of the fit."""
+    """``ℓ`` there, up to a constant of the fit."""
     held: float
     """``−log q(y)`` a held-out datum, after the step."""
     truth: float
     """``−log p(y)`` a held-out datum for the truth."""
     found: int
-    """The means of the truth found after the step (``dyadic.scene.score.Recovery``)."""
-    effective: float
-    """How many particles the weights are spread over after the step."""
+    """The endpoints of the truth found after the step (``dyadic.scene.score.Arrived``)."""
     level: int = 0
     """The last level of the fit the step is of."""
-    maps: float = 0.0
-    """How many maps the weights of that level are spread over after the step; nothing
-    for the level 0."""
 
     @property
     def divergence(self) -> float:
@@ -101,88 +94,59 @@ class Recorder(Protocol):
         trace: TracebackType | None,
     ) -> None: ...
 
-    def row(self, row: Row, particles: Particles | Cascade) -> None:
-        """A step and the point after it, kept."""
+    def row(self, row: Row, at: Cascade) -> None:
+        """A step and the cascade after it, kept."""
         ...
 
-    def finished(self, last: Row, particles: Particles | Cascade, settled: bool) -> None:
-        """The fit ended at ``particles`` after the step ``last``; ``settled`` where it did
-        not run out of steps."""
+    def finished(self, last: Row, at: Cascade, settled: bool) -> None:
+        """The fit ended at ``at`` after the step ``last``; ``settled`` where it did not run
+        out of steps."""
         ...
 
 
-def first(point: Particles | Cascade) -> Particles:
-    """The level 0 of ``point``."""
-    return point.shifts if isinstance(point, Cascade) else point
-
-
-def beside(point: Particles | Cascade) -> dict[str, npt.NDArray[Any]]:
-    """The maps of ``point`` and their weights; nothing for a fit of one level."""
-    if not isinstance(point, Cascade):
-        return {}
+def beside(at: Cascade) -> dict[str, npt.NDArray[Any]]:
+    """The coefficients of every level of ``at`` as they are held: ``logits_i`` and
+    ``moves_i``."""
     kept: dict[str, npt.NDArray[Any]] = {}
-    for place, maps in enumerate(point.maps, start=1):
-        kept[f"maps_{place}"] = np.asarray(maps.matrices, np.float32)
-        kept[f"map_weights_{place}"] = np.asarray(maps.weights, np.float64)
+    for place, level in enumerate(at.levels):
+        kept[f"logits_{place}"] = np.asarray(level.logits, np.float32)
+        kept[f"masses_{place}"] = np.asarray(level.masses, np.float32)
+        kept[f"moves_{place}"] = np.asarray(level.moves, np.float32)
     return kept
 
 
 # ------------------------------------------------------------------------------ in the store
-def level(point: Particles | Cascade) -> dict[str, npt.NDArray[Any]]:
-    """The level 0 of ``point`` as the store keeps a level of a cascade: its weights and
-    its atoms."""
-    particles = first(point)
-    return {
-        "weights_0": np.asarray(particles.weights, np.float64),
-        "atoms_0": np.asarray(particles.positions, np.float64),
-    }
-
-
-def deep(point: Particles | Cascade) -> Cascade:
-    """``point`` as a cascade: particles are one of no maps."""
-    return point if isinstance(point, Cascade) else Cascade(point)
-
-
-def affine(point: Particles | Cascade, levels: int) -> dict[str, npt.NDArray[Any]]:
-    """``point`` as the store keeps a cascade of ``levels`` levels of affine rules (the top
-    of this file): every atom ``(b, vec A)``, and a level it has not as the one atom that
-    moves nothing."""
-    cascade = deep(point)
-    places = np.asarray(cascade.shifts.positions, np.float32)
-    count, wide = places.shape
-    kept: dict[str, npt.NDArray[Any]] = {
-        "weights_0": np.asarray(cascade.shifts.weights, np.float64),
-        "atoms_0": np.concatenate([places, np.zeros((count, wide * wide), np.float32)], axis=1),
-    }
-    for place in range(1, levels):
-        if place > cascade.depth:
+def fields(at: Cascade, levels: int) -> dict[str, npt.NDArray[Any]]:
+    """``at`` as the store keeps a cascade of ``levels`` levels (the top of this file):
+    every atom ``(0, a_j, vec b_j)`` of the weight ``π_j``, and a level it has not as the
+    one atom of no coefficient."""
+    spare = at.of_logits.least
+    wide = spare + at.of_logits.count + at.of_moves.count * at.dimension
+    kept: dict[str, npt.NDArray[Any]] = {}
+    for place in range(levels):
+        if place >= at.depth:
             kept[f"weights_{place}"] = np.ones(1, np.float64)
-            kept[f"atoms_{place}"] = np.zeros((1, wide * (1 + wide)), np.float32)
+            kept[f"atoms_{place}"] = np.zeros((1, wide), np.float32)
             continue
-        maps = cascade.maps[place - 1]
-        matrices = np.asarray(maps.matrices, np.float32)
-        still = np.zeros((maps.count, wide), np.float32)
-        kept[f"weights_{place}"] = np.asarray(maps.weights, np.float64)
-        kept[f"atoms_{place}"] = np.concatenate(
-            [still, matrices.reshape(maps.count, wide * wide)], axis=1
-        )
+        level = at.levels[place]
+        moves = np.asarray(level.moves, np.float32).reshape(level.count, -1)
+        masses = np.exp(np.asarray(level.log_masses, np.float64))
+        kept[f"weights_{place}"] = masses / masses.sum()
+        logits = np.asarray(level.logits, np.float32)
+        first = np.zeros((level.count, spare), np.float32)
+        kept[f"atoms_{place}"] = np.concatenate([first, logits, moves], 1)
     return kept
 
 
-def counts(point: Particles | Cascade, levels: int) -> list[int]:
-    """The atoms of some weight of every level of ``point`` kept with ``levels`` levels: the
-    slots of no weight are not of its law.  A level it has not is its one atom."""
-    cascade = deep(point)
-    weights = [cascade.shifts.weights, *(maps.weights for maps in cascade.maps)]
-    opened = [int(np.count_nonzero(np.asarray(held) > 0.0)) for held in weights]
-    return opened + [1] * (levels - len(opened))
+def counts(at: Cascade, levels: int) -> list[int]:
+    """The atoms of every level of ``at`` kept with ``levels`` levels.  A level it has not
+    is its one atom."""
+    return [level.count for level in at.levels] + [1] * (levels - at.depth)
 
 
-def shown(settings: Settings, scene: Scene) -> int:
-    """The levels a fit of ``scene`` with ``settings`` is kept with: those of the fit, or of
-    the truth where they are more; 1 for a fit of one level, whatever its truth."""
-    if settings.stages == 1:
-        return 1
+def shown(settings: Settings) -> int:
+    """The levels a fit with ``settings`` is kept with: those of the fit, or of the truth
+    where they are more."""
     return max(settings.stages, settings.levels)
 
 
@@ -195,47 +159,52 @@ def params(settings: Settings, given: Given, levels: int) -> dict[str, Any]:
         "levels": settings.stages,
         "all_paths": True,
         "noise": 0.0,
-        "prior": float(given.of_shifts.precision),
-        "dirichlet": settings.a,
+        "prior": 1.0,
         "caution": settings.pace,
         "every": settings.every,
     }
     defaults = {
         **shown,
         "levels": usual.stages,
-        "prior": usual.gamma,
-        "dirichlet": usual.a,
         "caution": usual.pace,
         "every": usual.every,
     }
     return {
         "seed": settings.seed,
         "ks": [settings.k] * settings.levels,
-        "equal_weights": True,
-        "affine": settings.levels > 1,
+        "equal_weights": False,
+        "affine": False,
+        "fields": True,
         "d": settings.d,
         "n": settings.n,
         "observation": "gaussian",
         "sigma": settings.sigma,
         "atoms": settings.count,
         "stages": settings.stages,
+        "after": settings.after,
         "prefixes": settings.prefixes,
-        "theta2": settings.theta2,
         "kernels": given.variances,
-        "prior_of_maps": float(given.of_maps.precision),
+        "below": list(given.spreads),
+        "concentration": settings.concentration,
+        "orders": settings.orders,
+        "logit_orders": settings.logit_orders or settings.orders,
+        "length": settings.reach,
         **shown,
-        "construction": "dyadic: a mixture of Q weighted particles under N(y; x, t I), each "
-        "step the part c of the way to the M-step; kept as one level of shifts.  With "
-        "several stages: then Q maps A_k of the level l are opened for l = 1, 2, …, a state "
-        "x going to x + 2⁻ˡ A_k x, every atom of every level the part c of the way to its "
-        "own best with the others held, a datum's paths through P prefixes; kept with every "
-        "level, a shift as the affine rule (b, 0) and a map as (0, A), a level not yet "
-        "opened as the one atom (0, 0)",
-        "start": settings.start,
+        "construction": "dyadic: a cascade from the origin, R atoms a level, each a mass π_j, "
+        "the field of its logit and the field of its move on the features exp(−|x|²/2λ²) x^α "
+        "/ (λ^|α| √α!) cut at a few orders, the logit without the degree 0; a state x read "
+        "by the level i goes to x + 2⁻ⁱ v_j(x) with the weight softmax_j (log π_j + g_j(x)).  "
+        "Levels are opened one after the other with atoms of one mass, every coefficient "
+        "N(0, 1); a fit goes down −Σ log q̃ + ½ Σ |θ_j|² − (a − 1) Σ log π_j, every atom of "
+        "every level the part c of a step by its own blocks, its logit, its move and the "
+        "logit of its mass, a datum's paths through P prefixes; kept with every level, an "
+        "atom as (0, a_j, vec b_j) of the weight π_j, a level not yet opened as the one atom "
+        "of no coefficient",
         "start_seed": settings.start_seed,
         "kernel_width": given.variances[0] ** 0.5 / settings.sigma,
         "window": settings.window,
         "fall": settings.fall,
+        "still": settings.still,
         "most_steps": settings.most,
         "L": levels,
         "scales": [scale(place) for place in range(levels)],
@@ -261,27 +230,27 @@ class Stored:
         """The levels the fit is kept with."""
         return len(self.means)
 
-    def kept(self, point: Particles | Cascade) -> dict[str, npt.NDArray[Any]]:
-        """``point`` as the store keeps the levels of this fit."""
-        return level(point) if self.levels == 1 else affine(point, self.levels)
+    def kept(self, at: Cascade) -> dict[str, npt.NDArray[Any]]:
+        """``at`` as the store keeps the levels of this fit."""
+        return fields(at, self.levels)
 
     @classmethod
     def opened(cls, store: Store, settings: Settings, scene: Scene, given: Given) -> Stored:
         """A fit of ``scene`` begun in ``store``: its settings, and the scene with its
-        truth.  For a fit of one level the truth is a cascade of one level of the scale 1,
-        whose atoms are what the data are drawn about; for a fit of several, the levels of
-        the truth as affine rules (the top of this file)."""
-        target, levels = scene.target, shown(settings, scene)
-        if levels == 1:
-            truth: Particles | Cascade = target.particles
-            arrays = {"scales": np.asarray([1.0]), "group": np.asarray("translation")}
-            arrays |= level(truth)
-        else:
-            truth = target.levels or Cascade(target.particles)
-            scales = np.asarray([scale(place) for place in range(levels)])
-            arrays = {"scales": scales, "group": np.asarray("affine")}
-            arrays |= affine(truth, levels) | beside(truth)
-        arrays |= {"data": np.asarray(scene.data), "eval_data": np.asarray(scene.held)}
+        truth, a cascade on the features of the fit (the top of this file)."""
+        truth, levels = scene.target.levels, shown(settings)
+        if truth is None:
+            raise ValueError("the truth of a fit that is kept is a cascade")
+        arrays: dict[str, npt.NDArray[Any]] = {
+            "scales": np.asarray([scale(place) for place in range(levels)]),
+            "group": np.asarray("fields"),
+            "length": np.asarray(settings.reach),
+            "orders": np.asarray(settings.orders),
+            "logit_orders": np.asarray(settings.logit_orders or settings.orders),
+            "data": np.asarray(scene.data),
+            "eval_data": np.asarray(scene.held),
+        }
+        arrays |= fields(truth, levels) | beside(truth)
         run_id = store.begin(
             settings.name,
             params(settings, given, levels),
@@ -305,28 +274,28 @@ class Stored:
         if error is not None:
             self.store.failed(self.run_id, time.time() - self.began, repr(error))
 
-    def row(self, row: Row, particles: Particles | Cascade) -> None:
+    def row(self, row: Row, at: Cascade) -> None:
         self.store.step(
             self.run_id,
             row.step,
             row.variance,
             row.nll,
-            counts(particles, self.levels),
+            counts(at, self.levels),
             row.held,
             row.truth,
-            self.kept(particles),
+            self.kept(at),
         )
 
-    def finished(self, last: Row, particles: Particles | Cascade, settled: bool) -> None:
+    def finished(self, last: Row, at: Cascade, settled: bool) -> None:
         """The divergence is kept with no standard error: none is computed."""
         self.store.finish(
             self.run_id,
             time.time() - self.began,
-            list(zip(counts(particles, self.levels), self.means, strict=True)),
+            list(zip(counts(at, self.levels), self.means, strict=True)),
             last.divergence,
             float("nan"),
             None,
-            {**self.kept(particles), **beside(particles)},
+            {**self.kept(at), **beside(at)},
         )
 
 
@@ -364,16 +333,11 @@ class Lines:
         told = {**how, "seconds": round(time.time() - self.began, 2)}
         (self.folder / "ended.json").write_text(json.dumps(told, indent=1) + "\n")
 
-    def row(self, row: Row, particles: Particles | Cascade) -> None:
+    def row(self, row: Row, at: Cascade) -> None:
         with (self.folder / "rows.jsonl").open("a") as rows:
             rows.write(json.dumps(row.told) + "\n")
 
-    def finished(self, last: Row, particles: Particles | Cascade, settled: bool) -> None:
+    def finished(self, last: Row, at: Cascade, settled: bool) -> None:
         saved: Any = np.savez  # typed with ``allow_pickle`` among the arrays
-        saved(
-            self.folder / "final.npz",
-            positions=np.asarray(first(particles).positions),
-            weights=np.asarray(first(particles).weights),
-            **beside(particles),
-        )
+        saved(self.folder / "final.npz", **beside(at))
         self._ended({"status": "done", "settled": settled, **last.told})
