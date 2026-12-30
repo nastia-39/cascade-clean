@@ -194,6 +194,22 @@ def test_the_tree_of_affine_rules_is_the_recursion() -> None:
     assert len(Tree.of(levels, SCALES, np.zeros(D), 4).levels[1]["w"]) == 4
 
 
+def test_the_tree_goes_through_the_atoms_that_carry_weight() -> None:
+    """Of a level, the heaviest atoms that hold all but 1% of its mass, those of one weight
+    together; the weights of the paths are shared among them."""
+    np.testing.assert_array_equal(Tree.carrying(np.full(6, 1.0 / 6.0)), np.arange(6))
+    w = np.array([0.5, 1e-4, 0.3, 0.0, 0.196, 3.9e-3])
+    np.testing.assert_array_equal(Tree.carrying(w), [0, 2, 4])
+    np.testing.assert_array_equal(Tree.carrying(np.zeros(3)), [])
+    rng = np.random.default_rng(1)
+    atoms = rng.normal(size=(6, D * (1 + D)))
+    tree = Tree.of([(w, atoms), (w, atoms)], SCALES, np.zeros(D), 1000)
+    assert sorted(set(tree.levels[0]["slot"].tolist())) == [0, 2, 4]
+    assert tree.levels[1]["x"].shape == (9, D)
+    np.testing.assert_allclose(tree.levels[1]["w"].sum(), 1.0)
+    np.testing.assert_allclose(tree.levels[0]["w"], np.array([0.5, 0.3, 0.196]) / 0.996)
+
+
 @pytest.mark.parametrize("affine", [False, True])
 def test_the_frames_of_a_run(tmp_path: Path, affine: bool) -> None:
     store, first, second = kept(tmp_path, affine)

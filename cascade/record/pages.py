@@ -608,11 +608,6 @@ function lastOf(xs) { return xs[xs.length - 1]; }
 
 function shownOf(nodes) { return nodes.total > nodes.length ? ` (heaviest ${nodes.length} of ${nodes.total})` : ""; }
 
-function sizes(nodes, base) {
-  const wmax = maxOf(nodes.map(n => n.w), 1e-300);
-  return nodes.map(n => Math.max(2, base * Math.sqrt(n.w / wmax)));
-}
-
 function newbornSlots(f, prev, l) {   // slots alive now and dead in the previous shown frame
   if (!prev) return new Set();
   return new Set(f.levels[l].w.map((w, j) => (w > 0 && !(prev.levels[l].w[j] > 0)) ? j : -1).filter(j => j >= 0));
@@ -628,11 +623,48 @@ function ring(nodes, extra = {}) {
 // Each fit atom is joined to its nearest truth atom; `e` is that distance in the full space, in units of the level's
 // truth separation: the plane is a picture, `e` the measurement (> 1/2: closer to no truth atom than to a neighbour's gap)
 const FAR = 0.5;
-// a light atom holds fewer than LIGHT data, N w < LIGHT (N unknown: less than a tenth of an equal share).  Under a
-// uniform prior of the weights an atom with no data has N w ≈ Exp(1), above 5 less than once in a hundred
-const LIGHT = 5;
-function isLight(id, w, count) { const n = RUNS[id] ? RUNS[id].n : null; return n ? n * w < LIGHT : w < 0.1 / count; }
-function fmtW(w) { return w >= 0.001 && w < 1000 ? w.toPrecision(3) : w.toExponential(1); }
+// the weights of the points of one picture (the atoms of a level, the states after a level, the endpoints): a point
+// is negligible when the points heavier than it hold all but NEGLIGIBLE of the mass already, and it is drawn when it
+// is among the heaviest that hold the part `keep` of the mass (1: every point).  Points of one weight fall together.
+const NEGLIGIBLE = 0.01;
+const SPAN = Math.log(1000);   // a point a thousand times lighter than the heaviest is drawn at the smallest size
+function weighed(ws, keep) {
+  const order = ws.map((_, i) => i).sort((a, b) => ws[b] - ws[a]), n = ws.length, rank = new Array(n);
+  let total = 0; for (const w of ws) total += w;
+  const cutAt = part => { let cum = 0; for (const i of order) { cum += ws[i]; if (cum >= part * total * (1 - 1e-9)) return ws[i]; } return 0; };
+  order.forEach((i, r) => { rank[i] = r + 1; });
+  const least = cutAt(1 - NEGLIGIBLE), shown = keep >= 1 ? 0 : cutAt(keep);
+  const negligible = ws.map(w => w < least);
+  return {n, total: total || 1, wmax: n ? ws[order[0]] : 1, rank, negligible, kept: ws.map(w => w >= shown),
+    carrying: Math.max(1, negligible.filter(b => !b).length)};
+}
+function sizeOf(w, wmax, small, large) { return Math.max(small, large + (large - small) * Math.log(w / wmax) / SPAN); }
+function largest(n, most) { return Math.min(most, Math.max(3, 140 / Math.sqrt(Math.max(n, 1)))); }   // many points: smaller ones
+function weightText(w, W, i) {   // what the weight of a point means among the points of its picture
+  // an equal share: the mass split evenly among the points that carry weight (the negligible ones left out)
+  const share = w * W.carrying / W.total, rel = w / W.wmax, above = Math.log(share);
+  return `w ${fmtW(w)} · ${fmtW(share)} × an equal share (1/${W.carrying})` +
+    `<br>logit ${w > 0 ? (above >= 0 ? "+" : "−") + Math.abs(above).toFixed(2) : "−∞"} against an equal share` +
+    ` · ${w > 0 ? Math.log(w).toFixed(2) : "−∞"} as it is` +
+    `<br>${rel >= 0.995 ? "the heaviest" : fmtW(rel) + " × the heaviest"} · rank ${W.rank[i]} of ${W.n}${W.negligible[i] ? " · negligible" : ""}`;
+}
+// the two traces of a set of fit points: the negligible ones under, small and half transparent; the others nearly
+// opaque, their size linear in the logit
+function weightTraces(base, xy, ws, W, color, small, large, hover, names) {
+  const out = [], idx = neg => ws.map((_, i) => i).filter(i => W.kept[i] && W.negligible[i] === neg);
+  const light = idx(true), heavy = idx(false);
+  if (light.length) out.push({...base, x: light.map(i => xy[i][0]), y: light.map(i => xy[i][1]), mode: "markers", type: "scatter",
+    name: names.light, legendgroup: names.group + "-light", showlegend: names.showLight,
+    marker: {color, size: Math.max(2, 0.7 * small), opacity: 0.3, line: {width: 0}},
+    hovertext: light.map(i => hover[i]), hoverinfo: "text"});
+  out.push({...base, x: heavy.map(i => xy[i][0]), y: heavy.map(i => xy[i][1]), mode: "markers", type: "scatter",
+    name: names.heavy, legendgroup: names.group, showlegend: names.show,
+    marker: {color, size: heavy.map(i => sizeOf(ws[i], names.wmax ?? W.wmax, small, large)), opacity: 0.92, line: {color: css("--surface"), width: names.line ?? 0.5}},
+    hovertext: heavy.map(i => hover[i]), hoverinfo: "text"});
+  out.heavy = heavy;
+  return out;
+}
+function fmtW(w) { return w === 0 ? "0" : w >= 0.001 && w < 1000 ? w.toPrecision(3) : w.toExponential(1); }
 function tint(hex, share) {   // the colour mixed with the page's surface: share 0 is the colour, 1 the surface
   const rgb = c => { const m = /^#?([0-9a-f]{6})$/i.exec(c.trim()); return m ? [0, 2, 4].map(i => parseInt(m[1].slice(i, i + 2), 16)) : null; };
   const a = rgb(hex), b = rgb(css("--surface")) || [255, 255, 255]; if (!a) return hex;
@@ -668,40 +700,34 @@ function levelTraces(id, k) {
     const T = S.truth[l], first = p === 0;
     const alive = lev.w.map((w, j) => w > 0 ? j : -1).filter(j => j >= 0);
     const pts = alive.map(j => own(S, lev, j)), ws = alive.map(j => lev.w[j]), wmax = maxOf(ws, 1e-300);
-    const light = ws.map(w => isLight(id, w, ws.length));
+    const W = weighed(ws, D.keep), light = W.negligible;
     if (T) {   // the match segments under everything: fit atom → its nearest truth atom
       const tp = T.w.map((_, j) => own(S, T, j));
       {   // only the atoms with a load that have a truth atom within FAR of a separation are joined to it
         const x = [], y = [];
         alive.forEach((j, i) => { const n = lev.n ? lev.n[j] : -1, e = lev.e ? lev.e[j] : null;
-          if (!light[i] && n >= 0 && e != null && e <= FAR) { x.push(pts[i][0], tp[n][0], null); y.push(pts[i][1], tp[n][1], null); } });
+          if (!light[i] && W.kept[i] && n >= 0 && e != null && e <= FAR) { x.push(pts[i][0], tp[n][0], null); y.push(pts[i][1], tp[n][1], null); } });
         if (x.length) traces.push({...ax, x, y, mode: "lines", type: "scatter", showlegend: false, hoverinfo: "skip",
           line: {color: css("--faint"), width: 1}});
       }
       if (T.fan) { const tr = fanTrace(T.fan, j => tp[j], T.w.map((w, j) => w > 0 ? j : -1).filter(j => j >= 0), ax, css("--muted"), 2.2, "solid", "truth A on its states", first); if (tr) traces.push(tr); }
-      const twmax = maxOf(T.w, 1e-300);
+      const twmax = Math.max(maxOf(T.w, 1e-300), W.wmax);   // one size rule for the truth's atoms and the fit's
       traces.push({...ax, x: tp.map(q => q[0]), y: tp.map(q => q[1]), mode: "markers", type: "scatter", name: "truth atoms", legendgroup: "truth", showlegend: first,
-        marker: {color: css("--muted"), symbol: "circle-open", size: T.w.map(w => Math.max(5, 9 * Math.sqrt(w / twmax))), line: {width: 1}},
-        text: T.w.map((w, j) => `level ${l} truth #${j} · w ${w.toFixed(3)}`), hoverinfo: "text"});
+        marker: {color: css("--muted"), symbol: "circle-open", size: T.w.map(w => sizeOf(w, twmax, 4.5, 9)), line: {width: 1}},
+        text: T.w.map((w, j) => `level ${l} truth #${j} · w ${fmtW(w)} · logit ${Math.log(w).toFixed(2)}`), hoverinfo: "text"});
     }
     if (lev.fan) { const tr = fanTrace(lev.fan, j => own(S, lev, j), alive, ax, color, 1.2, "dot", "fit A on the truth's states", first); if (tr) traces.push(tr); }
     const n = RUNS[id] ? RUNS[id].n : null;
-    const hover = alive.map((j, i) => `level ${l} · slot ${j}<br>w ${fmtW(ws[i])} · logit ${Math.log(ws[i]).toFixed(2)}` +
-        (n ? ` · N·w ${fmtW(n * ws[i])}` : "") +
+    const hover = alive.map((j, i) => `level ${l} · slot ${j}<br>${weightText(ws[i], W, i)}` +
+        (n ? `<br>N·w ${fmtW(n * ws[i])}` : "") +
         (lev.e && lev.e[j] != null ? `<br>nearest truth #${lev.n[j]} at ${lev.e[j].toFixed(3)} × separation` : "") +
         (lev.eA && lev.eA[j] != null ? `<br>A on the truth's states: relative error ${lev.eA[j].toFixed(3)}` : ""));
-    const pick = (xs, keep) => xs.filter((_, i) => light[i] === keep);
-    // the light atoms first (under the others), in a pale tint of the level's colour and one small size
-    if (light.some(b => b)) { const q = pick(pts, true);
-      traces.push({...ax, x: q.map(v => v[0]), y: q.map(v => v[1]), mode: "markers", type: "scatter", name: "light atoms" + (n ? ` (N·w < ${LIGHT})` : ""),
-        legendgroup: "light", showlegend: first || !traces.some(tr => tr.legendgroup === "light"),
-        marker: {color: tint(color, 0.62), size: 5, opacity: 1, line: {color: tint(color, 0.35), width: 0.6}},
-        hovertext: pick(hover, true), hoverinfo: "text"}); }
-    const heavy = pick(pts, false), hw = pick(ws, false), labelled = heavy.length <= (shown.length === 1 ? 40 : 14);
-    traces.push({...ax, x: heavy.map(q => q[0]), y: heavy.map(q => q[1]), mode: labelled ? "markers+text" : "markers", type: "scatter", name: "fit atoms", legendgroup: "fit", showlegend: first,
-      marker: {color, size: hw.map(w => Math.max(4, 9 * Math.sqrt(w / wmax))), opacity: 0.92, line: {color: css("--surface"), width: 0.6}},
-      text: hw.map(w => `${fmtW(w)} · ${Math.log(w).toFixed(1)}`), textposition: "top center", textfont: {size: 9, color: css("--muted")},
-      hovertext: pick(hover, false), hoverinfo: "text"});
+    const drawn = weightTraces(ax, pts, ws, W, color, 4.5, 9, hover, {wmax: T ? Math.max(maxOf(T.w, 1e-300), W.wmax) : undefined, heavy: "fit atoms", light: `negligible (the lightest ${100 * NEGLIGIBLE}% of the mass)`,
+      group: "fit", show: first, showLight: !traces.some(tr => tr.legendgroup === "fit-light"), line: 0.6});
+    const heavy = drawn.heavy, main = drawn[drawn.length - 1];
+    if (heavy.length <= (shown.length === 1 ? 40 : 14)) Object.assign(main, {mode: "markers+text",
+      text: heavy.map(i => `${fmtW(ws[i])} · ${Math.log(ws[i]).toFixed(1)}`), textposition: "top center", textfont: {size: 9, color: css("--muted")}});
+    drawn.forEach(tr => traces.push(tr));
     const born = newbornSlots(f, prev, l), nb = pts.filter((_, i) => born.has(alive[i]));
     if (nb.length) traces.push(ring(nb, ax));
   });
@@ -718,31 +744,40 @@ function dynTraces(id, k) {
   // the endpoints view can stop at a level: the states both trees have reached after it (the last level: the endpoints)
   const cut = Math.max(0, Math.min(D.cut == null ? levels.length - 1 : D.cut, levels.length - 1));
   const what = cut < levels.length - 1 ? `states after level ${cut}` : "endpoints";
+  // the truth's points and the fit's points they are drawn beside (the same level) are sized by one rule: the same
+  // heaviest weight, the same largest size, set by how many points carry weight in the fuller of the two
+  const beside = endpointsOnly ? cut : levels.length - 1, most = endpointsOnly ? 5 : NODE_SIZE[Math.min(beside, NODE_SIZE.length - 1)] + 2;
+  const FW = weighed(levels[beside].map(n => n.w), 1), scale = {wmax: FW.wmax, large: largest(FW.carrying, most)};
   if (S.truth.length) {
     const tt = truthTree(S), ends = endpointsOnly ? tt[Math.min(cut, tt.length - 1)] : lastOf(tt);
+    const TW = weighed(ends.map(n => n.w), 1);
+    scale.wmax = Math.max(FW.wmax, TW.wmax); scale.large = largest(Math.max(FW.carrying, TW.carrying), most);
+    const tsize = ends.map(n => sizeOf(n.w, scale.wmax, 0.55 * scale.large, scale.large));
     // drawn filled and half transparent beside the fit's, so that where the two coincide both still show
     traces.push({x: ends.map(n => n.xy[0]), y: ends.map(n => n.xy[1]), mode: "markers", type: "scatter",
       name: `truth ${endpointsOnly ? what : "endpoints"} · ${ends.length}${shownOf(ends)}`,
       marker: endpointsOnly
-        ? {color: css("--good"), symbol: "circle", size: sizes(ends, 6), opacity: 0.45, line: {width: 0.5, color: css("--good")}}
-        : {color: css("--muted"), symbol: "circle-open", size: sizes(ends, 6), line: {width: 1, color: css("--muted")}, opacity: 0.9},
-      text: ends.map(n => `truth · ${endpointsOnly ? what : "endpoint"} · w ${n.w.toFixed(3)}`), hoverinfo: "text"});
+        ? {color: css("--good"), symbol: "circle", size: tsize, opacity: 0.45, line: {width: 0.5, color: css("--good")}}
+        : {color: css("--muted"), symbol: "circle-open", size: tsize, line: {width: 1, color: css("--muted")}, opacity: 0.9},
+      text: ends.map((n, i) => `truth · ${endpointsOnly ? what : "endpoint"}<br>${weightText(n.w, TW, i)}`), hoverinfo: "text"});
   }
   levels.forEach((nodes, l) => {
     const color = LEVEL_COLORS[l % LEVEL_COLORS.length];
     if (endpointsOnly && l !== cut) return;
+    const ws = nodes.map(n => n.w), W = weighed(ws, D.keep);
     if (l > 0 && !endpointsOnly) {
       const x = [], y = [];
-      for (const n of nodes) { x.push(n.par[0], n.xy[0], null); y.push(n.par[1], n.xy[1], null); }
+      nodes.forEach((n, i) => { if (W.kept[i] && !W.negligible[i]) { x.push(n.par[0], n.xy[0], null); y.push(n.par[1], n.xy[1], null); } });
       traces.push({x, y, mode: "lines", type: "scatter", name: `level ${l} edges`, showlegend: false, hoverinfo: "skip",
         line: {color, width: Math.max(0.6, 1.8 - 0.5 * l)}, opacity: 0.55});
     }
-    traces.push({x: nodes.map(n => n.xy[0]), y: nodes.map(n => n.xy[1]), mode: "markers", type: "scatter",
-      name: (endpointsOnly ? `fit ${what} · ${nodes.length}` : `level ${l}`) + shownOf(nodes),
-      marker: endpointsOnly
-        ? {color: css("--accent"), symbol: "circle", size: sizes(nodes, 3.5), opacity: 0.8, line: {color: css("--accent"), width: 0}}
-        : {color, size: sizes(nodes, NODE_SIZE[Math.min(l, NODE_SIZE.length - 1)]), opacity: l === 0 ? 0.95 : 0.8, line: {color: css("--surface"), width: l === 0 ? 1.5 : 0.5}},
-      text: nodes.map(n => `fit · ${endpointsOnly ? what : `level ${l}`} · slot ${n.slot} · w ${n.w.toFixed(3)}`), hoverinfo: "text"});
+    const shownCount = W.kept.filter(b => b).length;
+    const large = l === beside ? scale.large : largest(W.carrying, NODE_SIZE[Math.min(l, NODE_SIZE.length - 1)] + 2);
+    const title = (endpointsOnly ? `fit ${what}` : `level ${l}`) + ` · ${shownCount}${shownCount < nodes.length ? ` of ${nodes.length}` : ""}` + shownOf(nodes);
+    const hover = nodes.map((n, i) => `fit · ${endpointsOnly ? what : `level ${l}`} · slot ${n.slot}<br>${weightText(n.w, W, i)}`);
+    weightTraces({}, nodes.map(n => n.xy), ws, W, endpointsOnly ? css("--accent") : color, 0.55 * large, large, hover,
+      {heavy: title, light: `negligible (the lightest ${100 * NEGLIGIBLE}% of the mass)`, group: `fit${l}`, show: true, wmax: l === beside ? scale.wmax : undefined,
+       showLight: !traces.some(tr => (tr.legendgroup || "").endsWith("-light")), line: endpointsOnly ? 0 : (l === 0 ? 1.5 : 0.5)}).forEach(tr => traces.push(tr));
     const born = newbornSlots(f, prev, l), nb = nodes.filter(n => born.has(n.slot));
     if (nb.length && !endpointsOnly) traces.push(ring(nb.map(n => n.xy)));
   });
@@ -810,8 +845,8 @@ function dynLayout(id, k) {
     const lev = f && f.levels[l], st = lev ? levelStats(lev) : null, T = S.truth[l];
     const count = st ? `${st.alive}${T ? "/" + T.w.filter(v => v > 0).length : ""}` : "";
     const worst = st && st.worst != null ? ` · worst ${st.worst < 0.01 ? st.worst.toExponential(0) : st.worst.toFixed(2)}` : "";
-    const lightCount = lev ? lev.w.filter((w, _, all) => w > 0 && isLight(id, w, all.filter(v => v > 0).length)).length : 0;
-    const farTxt = (lightCount ? ` · ${lightCount} light` : "") +
+    const lightCount = lev ? weighed(lev.w.filter(w => w > 0), 1).negligible.filter(b => b).length : 0;
+    const farTxt = (lightCount ? ` · ${lightCount} negl.` : "") +
       (st && st.worstA != null ? ` · A ${st.worstA < 0.01 ? st.worstA.toExponential(0) : st.worstA.toFixed(2)}` : "");
     L.annotations.push({text: `<b>level ${l}</b> · ${count}${worst}${farTxt}`, xref: "paper", yref: "paper", x: left, xanchor: "left",
       y: top - h * BAND, yanchor: "bottom", showarrow: false, font: {size: 12, color: LEVEL_COLORS[l % LEVEL_COLORS.length]}});
@@ -849,7 +884,7 @@ function dynSubsample(id) {   // the shown frames: every (stride / stride0)-th o
 }
 
 async function dynInit(id, scene, all, stride0, live) {
-  const D = DYN[id] = {scene, all, stride0, stride: stride0, frames: [], k: 0, timer: null, live, view: "levels", focus: "all", showData: true, cut: null};
+  const D = DYN[id] = {scene, all, stride0, stride: stride0, frames: [], k: 0, timer: null, live, view: "levels", focus: "all", showData: true, cut: null, keep: 1};
   const view = document.getElementById(`view${id}`), focus = document.getElementById(`focus${id}`);
   const cut = document.getElementById(`cut${id}`), data = document.getElementById(`data${id}`), dataBox = document.getElementById(`dataBox${id}`);
   const nLevels = all.length ? all[0].levels.length : scene.levels;
@@ -861,6 +896,8 @@ async function dynInit(id, scene, all, stride0, live) {
   focus.onchange = () => { D.focus = focus.value; redraw(); };
   cut.onchange = () => { D.cut = Number(cut.value); dynShow(id, D.k); };
   data.onchange = () => { D.showData = data.checked; dynShow(id, D.k); };
+  const keep = document.getElementById(`keep${id}`);
+  keep.onchange = () => { D.keep = Number(keep.value); dynShow(id, D.k); };
   view.value = D.view;
   controls();
   let resized = null;   // the grid's column count follows the card's width
@@ -1058,18 +1095,17 @@ PAGE_SIZE = 25  # runs per index page by default (the page's PAGE_SIZES offers t
 LAYOUT_KEY = "index.columns"  # what the store keeps the index's {order, widths} under
 STRIDES = (1, 2, 5, 10, 20, 50, 100)  # the animation's stride choices (in step with the JS)
 MAX_FRAMES = 400  # the animation starts at the stride that loads at most about this many
-MAX_NODES = 1_000_000  # … and at most about this many nodes of their trees, all frames together
+MAX_NODES = 3_000_000  # … and at most about this many nodes of their trees, all frames together
 
 
 def tree_nodes(params: dict[str, Any]) -> int:
     """The nodes of the tree of one frame of a fit of ``params`` (``frames.Tree``): at every
-    level its prefixes, no more than the data and than the tree keeps.  Nothing where the fit
-    does not say how many atoms a level has."""
-    atoms, levels, data = params.get("atoms"), params.get("levels"), params.get("n")
-    if not (isinstance(atoms, int) and isinstance(levels, int) and isinstance(data, int)):
+    level its prefixes, no more than the tree keeps.  Nothing where the fit does not say how
+    many atoms a level has."""
+    atoms, levels = params.get("atoms"), params.get("levels")
+    if not (isinstance(atoms, int) and isinstance(levels, int)):
         return 0
-    most = max(1, min(TREE_NODES, data))
-    return sum(min(most, atoms**depth) for depth in range(1, levels + 1))
+    return sum(min(TREE_NODES, atoms**depth) for depth in range(1, levels + 1))
 
 
 def first_stride(kept: int, params: dict[str, Any]) -> int:
@@ -1690,6 +1726,11 @@ class Pages:
             f"<select id='cut{eid}' title='the endpoints view: stop both trees after this level and show the states reached' hidden></select>"
             f"<label id='dataBox{eid}' title='show the data points' hidden>"
             f"<input type='checkbox' id='data{eid}' checked>data</label>"
+            f"<select id='keep{eid}' title='hide the lightest fit atoms, states and endpoints: "
+            "draw only the heaviest that together hold this part of the mass'>"
+            "<option value='1' selected>every point</option><option value='0.999'>heaviest 99.9% of the mass</option>"
+            "<option value='0.99'>heaviest 99%</option><option value='0.9'>heaviest 90%</option>"
+            "<option value='0.5'>heaviest 50%</option></select>"
             f"<select id='stride{eid}' title='which kept points to show'></select>"
             f"<span class='info' id='info{eid}'></span></div>"
         )
@@ -1697,7 +1738,7 @@ class Pages:
             "<section class='card'><header><h2>Dynamics</h2><span class='sub'>the fit over the data "
             "and the truth — as a tree of prefixes (level 0 atoms, the atoms of the next level attached, …), as "
             "its endpoints, or level by level, each in its own plane with every fit atom joined to "
-            "its nearest truth atom (distances measured in the full space); labels are weight · logit (log w), light atoms (fewer than 5 data, N·w < 5) pale.  Affine "
+            "its nearest truth atom (distances measured in the full space); labels are weight · logit (log w).  A fit point is drawn nearly opaque at a size linear in its logit; the lightest that together hold under 1% of the mass are negligible, drawn small and half transparent; in the tree and the endpoints the truth's points are sized by the same rule as the fit's; hovering a point gives its weight and its logit against an equal share, the mass split evenly among the points that carry weight.  Affine "
             "rules: an atom is its mean displacement b + A x̄ at its input states, with a fan to "
             "its displacement at each of the truth's input states (the part of A the data see); "
             "'A' is the worst relative error of that part against the matched truth rule"

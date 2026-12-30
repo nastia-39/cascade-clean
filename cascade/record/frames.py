@@ -61,8 +61,12 @@ type Level = tuple[np.ndarray, np.ndarray]
 """``(weights, atoms)`` of a level."""
 
 TREE_NODES = 20_000
-"""The most prefixes of a level a ``Tree`` keeps, the heaviest.  It is lowered to the number
-of data: every datum is on one path, so no more than ``N`` prefixes of a level hold data."""
+"""The most prefixes of a level a ``Tree`` keeps, the heaviest.  It is not lowered to the
+number of data: the truth and a fit do not have the same prefixes among their heaviest, and
+a prefix of one whose match is left out of the other reads as not fitted."""
+NEGLIGIBLE = 0.01
+"""The part of the mass of a level its negligible atoms hold at most, the lightest of it: a
+``Tree`` goes through the others only (in step with the page's ``NEGLIGIBLE``)."""
 CACHE = 50_000
 """The frames kept read, by file; the oldest are dropped beyond it."""
 
@@ -234,20 +238,33 @@ class Fields:
         wide = self.count(self.logit_orders)
         return atoms[:, :wide], atoms[:, wide:].reshape(len(atoms), -1, self.d)
 
-    def read_at(
+    def shares(
         self, atoms: np.ndarray, states: np.ndarray, masses: np.ndarray | None = None
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """What the atoms ``atoms`` are at the states ``states``: the weight of every atom
-        ``(R, n)``, ``softmax_j (log π_j + f_j(x))`` with ``π = masses`` (one mass where none
-        is given), and its move ``(R, n, d)``."""
-        logits, moves = self.split(atoms)
-        raw = logits @ self.features(states, self.logit_orders).T
+    ) -> np.ndarray:
+        """The weight of every atom of ``atoms`` at every one of ``states``, ``(R, n)``:
+        ``softmax_j (log π_j + f_j(x))`` with ``π = masses`` (one mass where none is given)."""
+        raw = self.split(atoms)[0] @ self.features(states, self.logit_orders).T
         if masses is not None:
             raw = raw + np.log(np.asarray(masses, float))[:, None]
         raw = raw - raw.max(axis=0, keepdims=True)
         share = np.exp(raw)
-        return share / share.sum(axis=0, keepdims=True), np.einsum(
-            "rfd,nf->rnd", moves, self.features(states, self.orders)
+        return share / share.sum(axis=0, keepdims=True)
+
+    def moved(
+        self, atoms: np.ndarray, states: np.ndarray, taken: np.ndarray, at: np.ndarray
+    ) -> np.ndarray:
+        """``(k, d)``: the move of the atom ``taken[i]`` at the state ``at[i]``, for every
+        ``i``: of the pairs asked alone, not of every atom at every state."""
+        features = self.features(states, self.orders)[at]
+        return np.einsum("kfd,kf->kd", self.split(atoms)[1][taken], features)
+
+    def read_at(
+        self, atoms: np.ndarray, states: np.ndarray, masses: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """What the atoms ``atoms`` are at the states ``states``: the weight of every atom
+        ``(R, n)`` (``shares``) and its move ``(R, n, d)``."""
+        return self.shares(atoms, states, masses), np.einsum(
+            "rfd,nf->rnd", self.split(atoms)[1], self.features(states, self.orders)
         )
 
 
@@ -268,6 +285,17 @@ class Tree:
         atoms = np.asarray(atoms, float)
         return atoms[..., :d], atoms[..., d:].reshape(*atoms.shape[:-1], d, d)
 
+    @staticmethod
+    def carrying(w: np.ndarray) -> np.ndarray:
+        """The atoms of the weights ``w`` that are not negligible, by their places: the
+        heaviest that hold all but ``NEGLIGIBLE`` of the mass, atoms of one weight together."""
+        order = np.argsort(-w, kind="stable")
+        held = np.cumsum(w[order])
+        if not order.size or held[-1] <= 0.0:
+            return np.flatnonzero(w > 0.0)
+        last = int(np.count_nonzero(held < (1.0 - NEGLIGIBLE) * held[-1] * (1.0 - 1e-9)))
+        return np.flatnonzero(w >= w[order[min(last, order.size - 1)]])
+
     @classmethod
     def of(
         cls,
@@ -278,32 +306,34 @@ class Tree:
         fields: Fields | None = None,
     ) -> Tree:
         """The tree of ``levels`` from ``start``, at most ``nodes`` prefixes a level: of
-        affine rules, or with ``fields`` of atoms that are fields."""
+        affine rules, or with ``fields`` of atoms that are fields.  It goes through the
+        atoms that carry weight (``carrying``): a path through a negligible atom would take
+        the place of one that holds mass, and the weights of a level are shared among the
+        atoms it goes through."""
         d = start.shape[0]
         states, weights = start[None, :], np.ones(1)
         out: list[dict[str, np.ndarray]] = []
         for level, (w, atoms) in enumerate(levels):
-            alive = np.flatnonzero(w > 0.0)
+            alive = cls.carrying(np.asarray(w, float))
+            # the weights of every (atom, state) first, then the moves of the heaviest alone
             if fields is not None:
-                share, move = fields.read_at(atoms[alive], states, w[alive])
-                moved = states[None] + scales[level] * move
-                weight = share * weights[None, :]
+                weight = fields.shares(atoms[alive], states, w[alive]) * weights[None, :]
             else:
                 even = w[alive] / np.sum(w[alive]) if alive.size else w[alive]
-                b, turn = cls.split(atoms[alive], d)
-                moved = states[None] + scales[level] * (
-                    b[:, None, :] + states @ np.swapaxes(turn, 1, 2)
-                )
                 weight = even[:, None] * weights[None, :]
-            above = np.broadcast_to(np.arange(len(states))[None, :], weight.shape)
-            slot = np.broadcast_to(alive[:, None], weight.shape)
             order = np.argsort(-weight.reshape(-1), kind="stable")[:nodes]
+            taken, at = np.unravel_index(order, weight.shape)
+            if fields is not None:
+                move = fields.moved(atoms[alive], states, taken, at)
+            else:
+                b, turn = cls.split(atoms[alive], d)
+                move = b[taken] + np.einsum("kij,kj->ki", turn[taken], states[at])
             out.append(
                 {
-                    "x": moved.reshape(-1, d)[order],
+                    "x": states[at] + scales[level] * move,
                     "w": weight.reshape(-1)[order],
-                    "par": above.reshape(-1)[order],
-                    "slot": slot.reshape(-1)[order],
+                    "par": at,
+                    "slot": alive[taken],
                     "inc": states,
                     "inc_w": weights,
                 }
@@ -380,7 +410,7 @@ class Frames:
         d = data.shape[-1]
         truth: dict[str, Any] = {"data": data, "scales": scales, "group": group, "d": d}
         truth["basis"] = Plane.principal(data if len(data) >= 2 else np.zeros((1, d)))
-        nodes = max(1, min(TREE_NODES, len(data)))
+        nodes = TREE_NODES
         if group == "affine":
             start = np.zeros(d)  # CLAUDE.md §1: x_0 is the origin
             tree = Tree.of(levels, scales, start, nodes)
@@ -482,7 +512,7 @@ class Frames:
         rule."""
         scales, basis, planes = truth["scales"], truth["basis"], truth["planes"]
         if truth["group"] in ("affine", "fields"):
-            nodes = max(1, min(TREE_NODES, len(truth["data"])))
+            nodes = TREE_NODES
             fields: Fields | None = truth.get("fields")
             tree = Tree.of(levels, scales, np.zeros(truth["d"]), nodes, fields)
             means = tree.means(levels, scales) if fields is None else tree.moves(levels, fields)
